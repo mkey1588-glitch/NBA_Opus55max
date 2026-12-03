@@ -2,7 +2,9 @@
 
 A 3D basketball game in one self-contained HTML file: a custom WebGL2 engine, no frameworks, no build step and no asset downloads.
 
-To play, open `index.html` in a modern browser (Chrome, Edge, Firefox or Safari 15+).
+**Play it now:** https://nba-opus55max.vercel.app
+
+You can also open `index.html` directly in a modern browser (Chrome, Edge, Firefox or Safari 15+).
 
 ## Features
 
