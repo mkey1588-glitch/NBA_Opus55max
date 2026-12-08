@@ -12,7 +12,8 @@ You can also open `index.html` directly in a modern browser (Chrome, Edge, Firef
 - AI teammates and opponents that run pick-and-rolls, cut, help on defense, switch, box out, block and steal
 - A timed shot meter, pump fakes, crossovers, layups and dunks, with instant replays
 - Broadcast, courtside and skybox cameras, a pre-game intro and a free-throw camera
-- Synthesized crowd noise, arena music and a PA announcer (Web Audio, no audio files)
+- Two-voice TV commentary (play-by-play and analyst) that reacts to the game, recorded with a neural voice model and embedded in the page
+- Synthesized crowd noise and arena music (Web Audio)
 - Keyboard, several gamepads at once (co-op or head-to-head) and on-screen touch controls
 - 8 fictional teams, difficulty and quarter-length settings, and a CPU-vs-CPU watch mode
 - Real-time shadows, floor reflections, bloom, an instanced crowd and dynamic resolution scaling
@@ -42,3 +43,5 @@ On phones and tablets, play in landscape with the on-screen controls.
 All teams, players and arenas are fictional. This project isn't affiliated with or endorsed by any professional basketball league.
 
 The only network request is for Google Fonts; without it the game falls back to system fonts.
+
+The commentary voices were generated with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0).
