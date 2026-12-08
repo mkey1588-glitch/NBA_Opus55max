@@ -12,11 +12,11 @@ You can also open `index.html` directly in a modern browser (Chrome, Edge, Firef
 - AI teammates and opponents that run pick-and-rolls, cut, help on defense, switch, box out, block and steal
 - A timed shot meter, pump fakes, crossovers, layups and dunks, with instant replays
 - Broadcast, courtside and skybox cameras, a pre-game intro and a free-throw camera
-- Two-voice TV commentary (play-by-play and analyst) that reacts to the game, recorded with a neural voice model and embedded in the page
+- Two-voice TV commentary (play-by-play and analyst) that reacts to the game, recorded with a neural voice model and embedded in the page, with excited takes for big plays and live calls of clutch shots
 - Synthesized crowd noise and arena music (Web Audio)
 - Keyboard, several gamepads at once (co-op or head-to-head) and on-screen touch controls
 - 8 fictional teams, difficulty and quarter-length settings, and a CPU-vs-CPU watch mode
-- Real-time shadows, floor reflections, bloom, an instanced crowd and dynamic resolution scaling
+- Real-time shadows, floor reflections, bloom, an instanced crowd of animated fans who react to the game, and dynamic resolution scaling
 
 ## Controls
 
