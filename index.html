@@ -476,11 +476,20 @@ layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(locatio
 layout(location=4) in vec4 iPos; layout(location=5) in vec4 iCol; layout(location=6) in vec4 iCol2;
 uniform float uTime, uExcite, uCrowd;
 #endif
+#ifdef SKIN
+layout(location=4) in vec4 aBi; layout(location=5) in vec4 aBw;
+uniform mat4 uBones[NBONES];
+out vec3 vO;
+#endif
 uniform mat4 uVP, uModel, uLVP;
 out vec3 vW; out vec3 vN; out vec2 vUV; out vec4 vCol; out vec4 vLS;
 void main(){
   vec3 p = aPos; vec3 n = aNrm; vec4 col = aCol; vec2 uv = aUV;
-#ifdef INST
+#ifdef SKIN
+  mat4 sk = uBones[int(aBi.x)] * aBw.x + uBones[int(aBi.y)] * aBw.y + uBones[int(aBi.z)] * aBw.z + uBones[int(aBi.w)] * aBw.w;
+  vec4 w = sk * vec4(p, 1.0);
+  n = mat3(sk) * n; vO = p;
+#elif defined(INST)
   if (uCrowd > 0.5) {
     float ph = iCol.a, en = iCol2.a;
     float ex = uExcite * (0.35 + 0.65 * en);
@@ -513,9 +522,10 @@ void main(){
 }`;
 const FS_STD = `
 in vec3 vW; in vec3 vN; in vec2 vUV; in vec4 vCol; in vec4 vLS;
-uniform vec4 uColor; uniform sampler2D uTex; uniform float uUseTex;
+uniform vec4 uColor, uColor2, uColor3, uColor4; uniform sampler2D uTex; uniform float uUseTex;
 uniform vec3 uCamPos, uLightDir, uLightCol, uSky, uGround, uEmis;
 uniform float uSpec, uShine, uRim, uUnlit, uAlphaTest, uShadowOn, uFloor, uReflStr, uArena, uReflPass;
+uniform float uMode, uHead, uSSS, uSheen;
 uniform highp sampler2DShadow uShadow; uniform sampler2D uRefl; uniform vec2 uViewport; uniform vec2 uUVOff;
 out vec4 oCol;
 float shadowF(vec4 ls){
@@ -525,8 +535,86 @@ float shadowF(vec4 ls){
   for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) s += texture(uShadow, vec3(p.xy + vec2(x, y) * ts * 1.25, p.z - 0.0012));
   return s / 9.0;
 }
+#ifdef SKIN
+in vec3 vO;
+uniform vec4 uEye, uLid, uFX; uniform vec3 uHeadO;
+float hash3(vec3 p){ p = fract(p * 0.1031); p += dot(p, p.yzx + 33.33); return fract((p.x + p.y) * p.z); }
+float vnoise(vec3 p){ vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash3(i), hash3(i + vec3(1, 0, 0)), f.x), mix(hash3(i + vec3(0, 1, 0)), hash3(i + vec3(1, 1, 0)), f.x), f.y),
+             mix(mix(hash3(i + vec3(0, 0, 1)), hash3(i + vec3(1, 0, 1)), f.x), mix(hash3(i + vec3(0, 1, 1)), hash3(i + vec3(1, 1, 1)), f.x), f.y), f.z); }
+// eyebrows: arched band over the brow ridge with hair grain (head-local metres)
+float browMask(vec3 p){
+  float ax = abs(p.x); if (p.z < 0.045) return 0.0;
+  float t = (ax - 0.0105) / 0.047, tc = clamp(t, 0.0, 1.0);
+  float yb = 0.1378 + uFX.z + 0.006 * sin(3.14159 * pow(tc, 0.75)) - 0.004 * tc;
+  float th = (0.0046 + uFX.w) * (1.0 - 0.62 * tc);
+  float m = smoothstep(th, th * 0.45, abs(p.y - yb - th * 0.15)) * smoothstep(-0.07, 0.05, t) * smoothstep(1.05, 0.88, t);
+  float n = vnoise(vec3(ax * 700.0 + p.y * 300.0, p.y * 2200.0, p.z * 600.0));
+  return m * clamp(0.55 + 0.6 * n, 0.0, 1.0);
+}
+// lash line along the lid margins (same wedge as the sculpted eye opening)
+float lashMask(vec3 p){
+  float s = p.x > 0.0 ? 1.0 : -1.0; vec3 q = p - vec3(s * uEye.x, uEye.y, uEye.z); float r = length(q);
+  if (q.z < -0.003 || r > uEye.w + 0.0065 || r < uEye.w - 0.0005) return 0.0;
+  float ct = cos(uFX.x), st = sin(uFX.x);
+  float ry = ct * q.y - s * st * q.x, dz = q.z - uFX.y, up = ry * uLid.x - dz * uLid.y, lo = -ry * uLid.z - dz * uLid.w;
+  return max(smoothstep(0.0019, 0.0004, up) * smoothstep(-0.0008, -0.0001, up) * 0.95, smoothstep(0.0011, 0.0002, lo) * smoothstep(-0.0008, -0.0001, lo) * 0.5);
+}
+#endif
 float arenaLight(vec3 p){ float r = length(vec2(p.x / 17.0, p.z / 10.2)); return mix(0.2, 1.0, 1.0 - smoothstep(0.88, 1.5, r)) * (1.0 - smoothstep(14.0, 30.0, p.y) * 0.5); }
+// characters: masked albedo (r = AO, g/b = colour masks), wrapped "subsurface" skin, cloth sheen
+vec3 shadeChar(vec3 N, vec3 V, float sh, float al){
+  vec3 c = mix(mix(uColor.rgb, uColor2.rgb, vCol.g), uColor3.rgb, vCol.b);
+  float ao = vCol.r, hairA = 0.0, gloss = 0.0;
+#ifdef SKIN
+  if (uHead > 0.5) {
+    vec3 hp = vO - uHeadO; float hm = vCol.b, stip = vUV.x;
+    if (hm > 0.001 && stip > 0.0) {
+      float n = vnoise(hp * 2600.0) * 0.6 + vnoise(hp * 5200.0 + 7.0) * 0.4;
+      float sp = smoothstep(0.62 - hm * 0.45, 0.72 - hm * 0.45, n) * min(1.0, hm * 1.6);
+      sp = mix(sp, hm, clamp(length(fwidth(hp)) * 2600.0 - 0.4, 0.0, 1.0));
+      hm = mix(hm, sp, stip);
+    }
+    float bm = browMask(hp) * (1.0 - vCol.b * 0.5), ls = lashMask(hp);
+    vec3 sk = uColor.rgb * (0.94 + 0.12 * vnoise(hp * 160.0));
+    c = mix(mix(sk, uColor2.rgb, vCol.g), uColor3.rgb * (0.85 + 0.3 * vnoise(hp * 900.0)), hm);
+    c = mix(c, uColor4.rgb, bm * 0.9) * (1.0 - 0.85 * ls);
+    hairA = clamp(max(hm, bm), 0.0, 1.0); gloss = vUV.y;
+  } else {
+    if (uUseTex > 0.5) { vec4 t = texture(uTex, vUV); c = mix(c, pow(t.rgb, vec3(2.2)), t.a); }
+    if (uSheen > 0.0) c *= 0.95 + 0.1 * vnoise(vO * 700.0);
+    else if (uSSS > 0.0) c *= 0.95 + 0.1 * vnoise(vO * 90.0);
+  }
+#endif
+  float sss = uSSS * (1.0 - hairA);
+  float ndl = dot(N, uLightDir), d0 = max(ndl, 0.0);
+  float w = 0.5 * sss, dw = max((ndl + w) / (1.0 + w), 0.0);
+  vec3 scat = (dw - d0) * vec3(0.8, 0.42, 0.3) * sss;
+  float shs = mix(sh, 1.0, 0.4);
+  vec3 L = uLightCol * al;
+  vec3 amb = mix(uGround, uSky, N.y * 0.5 + 0.5) * mix(0.5, 1.0, al);
+  amb *= ao * mix(vec3(1.0), vec3(1.0, 0.82, 0.76), (1.0 - ao) * sss);
+  vec3 diff = c * (amb + L * (d0 * sh + scat * shs) * mix(1.0, ao, 0.35));
+  vec3 H = normalize(uLightDir + V); float nh = max(dot(N, H), 0.0), nv = max(dot(N, V), 0.0);
+  float fres = pow(1.0 - nv, 4.0);
+  float shine = uShine * mix(1.0, 0.5, hairA), l2 = sss > 0.0 ? 0.12 + gloss * 0.3 : 0.25;
+  float spec = ((1.0 - l2) * pow(nh, shine) * (shine + 8.0) / 25.0 + l2 * pow(nh, shine * 4.0) * (shine * 4.0 + 8.0) / 25.0);
+  spec *= uSpec * (1.0 + gloss * 2.0) * mix(1.0, 0.3, hairA) * (0.8 + 0.6 * fres) * ao;
+  vec3 col = diff + L * spec * sh * d0 * 1.4 + uEmis;
+  col += fres * uRim * vec3(0.75, 0.8, 0.95) * al * ao;
+  col += uSheen * pow(1.0 - nv, 2.0) * c * L * (0.25 + 0.75 * d0) * ao;
+  return col;
+}
 void main(){
+  if (uMode > 1.5) {
+    vec3 N = normalize(vN); if (!gl_FrontFacing) N = -N;
+    vec3 V = normalize(uCamPos - vW);
+    float al = uArena > 0.5 ? arenaLight(vW) : 1.0;
+    float sh = uShadowOn > 0.5 ? shadowF(vLS) : 1.0;
+    vec3 col = shadeChar(N, V, sh, al);
+    if (uReflPass > 0.5) col *= clamp(1.05 - vW.y * 0.05, 0.3, 1.0);
+    oCol = vec4(col, 1.0); return;
+  }
   vec4 base = uColor * vCol;
   if (uUseTex > 0.5) { vec4 t = texture(uTex, vUV + uUVOff); base.rgb *= pow(t.rgb, vec3(2.2)); base.a *= t.a; }
   if (base.a < uAlphaTest) discard;
@@ -558,9 +646,16 @@ layout(location=0) in vec3 aPos;
 #ifdef INST
 layout(location=4) in vec4 iPos;
 #endif
+#ifdef SKIN
+layout(location=4) in vec4 aBi; layout(location=5) in vec4 aBw;
+uniform mat4 uBones[NBONES];
+#endif
 uniform mat4 uLVP, uModel;
 void main(){
-#ifdef INST
+#ifdef SKIN
+  mat4 sk = uBones[int(aBi.x)] * aBw.x + uBones[int(aBi.y)] * aBw.y + uBones[int(aBi.z)] * aBw.z + uBones[int(aBi.w)] * aBw.w;
+  vec4 w = sk * vec4(aPos, 1.0);
+#elif defined(INST)
   float c = cos(iPos.w), s = sin(iPos.w); vec3 p = aPos;
   vec4 w = vec4(vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z) + iPos.xyz, 1.0);
 #else
@@ -647,6 +742,8 @@ const P = {
   net: makeProg(VS_NET, FS_NET), part: makeProg(VS_PART, FS_PART),
   bright: makeProg(VS_FS, FS_BRIGHT), blur: makeProg(VS_FS, FS_BLUR), fin: makeProg(VS_FS, FS_FINAL),
 };
+const NBONES = 20, SKIN_DEFS = `#define SKIN\n#define NBONES ${NBONES}\n`;
+P.skin = makeProg(VS_STD, FS_STD, SKIN_DEFS); P.depthS = makeProg(VS_DEPTH, FS_DEPTH, SKIN_DEFS);
 const emptyVAO = gl.createVertexArray();
 
 // ---------------- geometry ----------------
@@ -754,6 +851,17 @@ function makeMesh(g, inst) {
   gl.bindVertexArray(null);
   return mesh;
 }
+// compact skinned mesh: float pos/normal/uv, byte colour masks, byte bone indices + weights
+function makeCharMesh(d) {
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao); const bufs = [];
+  const buf = (loc, data, size, type, norm) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, type, norm, 0, 0); bufs.push(b); };
+  buf(0, d.pos, 3, gl.FLOAT, false); buf(1, d.nrm, 3, gl.FLOAT, false); buf(2, d.uv, 2, gl.FLOAT, false);
+  buf(3, d.col, 4, gl.UNSIGNED_BYTE, true); buf(4, d.bi, 4, gl.UNSIGNED_BYTE, false); buf(5, d.bw, 4, gl.UNSIGNED_BYTE, true);
+  const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, d.idx, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  return { vao, count: d.idx.length, type: d.idx instanceof Uint32Array ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, bufs, ib, verts: d.pos.length / 3 };
+}
+function freeCharMesh(m) { if (!m) return; gl.deleteVertexArray(m.vao); m.bufs.forEach(b => gl.deleteBuffer(b)); gl.deleteBuffer(m.ib); }
 
 // ---------------- textures & targets ----------------
 function texFromCanvas(cv, o = {}) {
@@ -813,11 +921,14 @@ const blackTex = (() => { const c = document.createElement('canvas'); c.width = 
 // ---------------- materials & queue ----------------
 function Mat(o) {
   return Object.assign({ color: [1, 1, 1, 1], tex: null, spec: 0.2, shine: 20, rim: 0, emis: [0, 0, 0], unlit: false, alphaTest: 0,
-    cast: true, refl: true, recv: true, floor: false, trans: false, arena: true, uvOff: null, cull: true, blend: 'alpha', crowd: false, decal: false }, o);
+    cast: true, refl: true, recv: true, floor: false, trans: false, arena: true, uvOff: null, cull: true, blend: 'alpha', crowd: false, decal: false,
+    mode: 0, color2: null, color3: null, color4: null, head: false, sss: 0, sheen: 0 }, o);
 }
-const RQ = { opaque: [], trans: [], decal: [], inst: [], nets: [], pool: [], pi: 0 };
+const RQ = { opaque: [], trans: [], decal: [], inst: [], nets: [], skin: [], pool: [], pi: 0 };
 function allocM4() { if (RQ.pi >= RQ.pool.length) RQ.pool.push(m4.create()); return RQ.pool[RQ.pi++]; }
 function drawMesh(mesh, model, mat) { (mat.decal ? RQ.decal : mat.trans ? RQ.trans : RQ.opaque).push({ mesh, model, mat }); }
+// skinned character part: lods = [fine..coarse], bones = per-character matrix palette
+function drawChar(lods, bones, mat, lod) { if (lods && lods.length) RQ.skin.push({ lods, bones, mat, lod }); }
 function drawInst(mesh, mat) { RQ.inst.push({ mesh, mat }); }
 function drawNet(mesh, model, ball, swish) { RQ.nets.push({ mesh, model, ball, swish }); }
 
@@ -902,6 +1013,11 @@ function applyMat(pr, m, pass) {
   U.f(pr, 'uUnlit', m.unlit ? 1 : 0); U.f(pr, 'uAlphaTest', m.alphaTest); U.f(pr, 'uArena', m.arena ? 1 : 0);
   U.f(pr, 'uFloor', m.floor && pass === 'main' && R.refl ? 1 : 0); U.f(pr, 'uReflStr', m.reflStr || 1); U.f(pr, 'uCrowd', m.crowd ? 1 : 0);
   U.v2(pr, 'uUVOff', m.uvOff ? m.uvOff[0] : 0, m.uvOff ? m.uvOff[1] : 0);
+  U.f(pr, 'uMode', m.mode);
+  if (m.mode === 2) {
+    U.v4(pr, 'uColor2', m.color2 || m.color); U.v4(pr, 'uColor3', m.color3 || m.color); U.v4(pr, 'uColor4', m.color4 || m.color); U.f(pr, 'uHead', m.head ? 1 : 0); U.f(pr, 'uSSS', m.sss); U.f(pr, 'uSheen', m.sheen);
+    if (m.head && m.face) { const f = m.face; U.v4(pr, 'uEye', f.eyes); U.v4(pr, 'uLid', f.fx.lid); U.v4(pr, 'uFX', [f.fx.tilt, f.fx.zc, f.fx.by, f.fx.bt]); U.v3(pr, 'uHeadO', f.o); }
+  }
   gl.activeTexture(gl.TEXTURE0);
   if (m.tex) { gl.bindTexture(gl.TEXTURE_2D, m.tex); U.f(pr, 'uUseTex', 1); } else { gl.bindTexture(gl.TEXTURE_2D, whiteTex); U.f(pr, 'uUseTex', 0); }
   if (m.cull) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
@@ -912,6 +1028,16 @@ function drawItems(list, pr, pass) {
     if (pass === 'refl' && !m.refl) continue;
     applyMat(pr, m, pass); U.m(pr, 'uModel', it.model);
     gl.bindVertexArray(it.mesh.vao); gl.drawElements(gl.TRIANGLES, it.mesh.count, it.mesh.type, 0);
+  }
+}
+function drawSkinItems(pr, pass) {
+  let lastB = null; const loc = pr.loc('uBones');
+  for (const it of RQ.skin) {
+    const m = it.mat; if (pass === 'refl' && !m.refl) continue;
+    applyMat(pr, m, pass);
+    if (it.bones !== lastB) { gl.uniformMatrix4fv(loc, false, it.bones); lastB = it.bones; }
+    const L = it.lods, mesh = pass === 'main' ? L[Math.min(it.lod | 0, L.length - 1)] : L[L.length - 1];
+    gl.bindVertexArray(mesh.vao); gl.drawElements(gl.TRIANGLES, mesh.count, mesh.type, 0);
   }
 }
 function drawInstItems(pr, pass) {
@@ -948,6 +1074,10 @@ function renderFrame() {
     for (const it of RQ.opaque) { if (!it.mat.cast) continue; U.m(pr, 'uModel', it.model); gl.bindVertexArray(it.mesh.vao); gl.drawElements(gl.TRIANGLES, it.mesh.count, it.mesh.type, 0); }
     pr = P.depthI; gl.useProgram(pr.p); U.m(pr, 'uLVP', R.lvp);
     for (const it of RQ.inst) { if (!it.mat.cast) continue; gl.bindVertexArray(it.mesh.vao); gl.drawElementsInstanced(gl.TRIANGLES, it.mesh.count, it.mesh.type, 0, it.mesh.icount); }
+    if (RQ.skin.length) {
+      pr = P.depthS; gl.useProgram(pr.p); U.m(pr, 'uLVP', R.lvp); const bl = pr.loc('uBones'); let lastB = null;
+      for (const it of RQ.skin) { if (!it.mat.cast) continue; if (it.bones !== lastB) { gl.uniformMatrix4fv(bl, false, it.bones); lastB = it.bones; } const mesh = it.lods[it.lods.length - 1]; gl.bindVertexArray(mesh.vao); gl.drawElements(gl.TRIANGLES, mesh.count, mesh.type, 0); }
+    }
     gl.disable(gl.POLYGON_OFFSET_FILL);
   }
   // --- reflection pass ---
@@ -957,6 +1087,7 @@ function renderFrame() {
     gl.frontFace(gl.CW);
     bindStd(P.std, 'refl', R.vpRefl); drawItems(RQ.opaque.filter(it => !it.mat.floor), P.std, 'refl');
     bindStd(P.inst, 'refl', R.vpRefl); drawInstItems(P.inst, 'refl');
+    if (RQ.skin.length) { bindStd(P.skin, 'refl', R.vpRefl); drawSkinItems(P.skin, 'refl'); }
     drawNets(R.vpRefl, 'refl');
     gl.frontFace(gl.CCW);
   }
@@ -965,6 +1096,7 @@ function renderFrame() {
   gl.clearColor(0.008, 0.01, 0.016, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   bindStd(P.std, 'main', R.vp); drawItems(RQ.opaque, P.std, 'main');
   bindStd(P.inst, 'main', R.vp); drawInstItems(P.inst, 'main');
+  if (RQ.skin.length) { bindStd(P.skin, 'main', R.vp); drawSkinItems(P.skin, 'main'); }
   drawNets(R.vp, 'main');
   // decals (blob shadows, indicator rings)
   if (RQ.decal.length) {
@@ -1017,7 +1149,7 @@ function renderFrame() {
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   unbindUnits();
   // reset queues
-  RQ.opaque.length = RQ.trans.length = RQ.decal.length = RQ.inst.length = RQ.nets.length = 0; RQ.pi = 0;
+  RQ.opaque.length = RQ.trans.length = RQ.decal.length = RQ.inst.length = RQ.nets.length = RQ.skin.length = 0; RQ.pi = 0;
   Parts.add = Parts.alpha = 0;
 }
 
@@ -1171,32 +1303,17 @@ function makeFloorCanvas(team) {
 }
 
 // ---- jersey ----
-function makeJerseyCanvas(team, pl, home) {
-  const W = 512, H = 256, c = cnv(W, H), x = c.getContext('2d');
-  const base = home ? team.light : team.c1, num = home ? team.c1 : team.c3, trim = team.c2;
-  x.fillStyle = base; x.fillRect(0, 0, W, H);
-  // knit texture
-  x.globalAlpha = 0.06; x.fillStyle = '#000'; for (let yy = 0; yy < H; yy += 3) for (let xx = (yy % 6 ? 0 : 1.5); xx < W; xx += 3) x.fillRect(xx, yy, 1, 1);
-  x.globalAlpha = 1;
-  const gx = x.createLinearGradient(0, 0, 0, H); gx.addColorStop(0, 'rgba(255,255,255,0.06)'); gx.addColorStop(1, 'rgba(0,0,0,0.12)'); x.fillStyle = gx; x.fillRect(0, 0, W, H);
-  // side panels + armholes
-  x.fillStyle = trim;
-  for (const sx of [0, W / 2, W]) { x.fillRect(sx - 11, 40, 22, H - 40); x.beginPath(); x.ellipse(sx, 0, 46, 62, 0, 0, PI); x.fill(); }
-  x.fillStyle = base; for (const sx of [0, W / 2, W]) { x.beginPath(); x.ellipse(sx, 0, 38, 52, 0, 0, PI); x.fill(); }
-  x.fillStyle = pl.skinHex; for (const sx of [0, W / 2, W]) { x.beginPath(); x.ellipse(sx, 0, 30, 40, 0, 0, PI); x.fill(); }
-  // V-neck front, round neck back
-  x.fillStyle = trim; x.beginPath(); x.moveTo(W * 0.25 - 50, 0); x.lineTo(W * 0.25, 58); x.lineTo(W * 0.25 + 50, 0); x.fill();
-  x.fillStyle = pl.skinHex; x.beginPath(); x.moveTo(W * 0.25 - 38, 0); x.lineTo(W * 0.25, 44); x.lineTo(W * 0.25 + 38, 0); x.fill();
-  x.fillStyle = trim; x.beginPath(); x.ellipse(W * 0.75, 0, 50, 22, 0, 0, PI); x.fill();
-  x.fillStyle = pl.skinHex; x.beginPath(); x.ellipse(W * 0.75, 0, 40, 13, 0, 0, PI); x.fill();
-  // hem
-  x.fillStyle = trim; x.fillRect(0, H - 9, W, 5);
+// jersey lettering only (transparent): u wraps the torso (front centre 0.25, back 0.75), v runs neck -> hem
+function makeJerseyPrints(team, pl, home) {
+  const W = 512, H = 352, c = cnv(W, H), x = c.getContext('2d');
+  const num = home ? team.c1 : team.c3, trim = team.c2, sx = 1.32;
   x.textAlign = 'center'; x.textBaseline = 'alphabetic';
+  const put = (cx, cy, draw) => { x.save(); x.translate(cx, cy); x.scale(sx, 1); draw(); x.restore(); };
   const word = team.name.toUpperCase();
-  fitFont(x, word, 170, 40); outlinedText(x, word, W * 0.25, 94, num, trim, 5);
-  x.font = fnt(96, 900, false); outlinedText(x, String(pl.num), W * 0.25, 196, num, trim, 7);
-  fitFont(x, pl.last.toUpperCase(), 190, 28, 800, false); outlinedText(x, pl.last.toUpperCase(), W * 0.75, 64, num, null, 0);
-  x.font = fnt(118, 900, false); outlinedText(x, String(pl.num), W * 0.75, 196, num, trim, 8);
+  put(W * 0.25, 112, () => { fitFont(x, word, 120, 34); outlinedText(x, word, 0, 0, num, trim, 5); });
+  put(W * 0.25, 196, () => { x.font = fnt(82, 900, false); outlinedText(x, String(pl.num), 0, 0, num, trim, 7); });
+  put(W * 0.75, 72, () => { fitFont(x, pl.last.toUpperCase(), 130, 26, 800, false); outlinedText(x, pl.last.toUpperCase(), 0, 0, num, trim, 3); });
+  put(W * 0.75, 196, () => { x.font = fnt(104, 900, false); outlinedText(x, String(pl.num), 0, 0, num, trim, 8); });
   return c;
 }
 
@@ -1370,7 +1487,7 @@ function buildRoster(team) {
     roster.push({
       first, last, num, pos, height, r, ovr: playerOvr(r, pos), star: i === team.star,
       skin, hair: Math.floor(rng() * 6), hairCol: R(HAIRC), beard: rng() < 0.45, sleeve: rng() < 0.3 ? (rng() < 0.5 ? 1 : -1) : 0,
-      headband: rng() < 0.18, legSleeve: rng() < 0.2, shoe: R([team.c1, '#111111', '#f1f1f1', team.c2, '#f1f1f1']), lefty: rng() < 0.12,
+      headband: rng() < 0.18, legSleeve: rng() < 0.2, shoe: R([team.c1, '#111111', '#f1f1f1', team.c2, '#f1f1f1']), lefty: rng() < 0.12, lookSeed: 5000 + team.id * 131 + i * 17,
     });
   }
   return roster;
@@ -1615,6 +1732,979 @@ function spawnConfetti(n, cols) {
   }
 }
 
+// ===== 06_avatar.js =====
+// ---------------------------------------------------------------------------
+// Avatars: background sculpting (worker pool), GPU caches, per-player looks,
+// bone palettes and LOD selection for the skinned characters
+// ---------------------------------------------------------------------------
+const AV_BONES = ['pel', 'abd', 'chest', 'neck', 'head', 'shL', 'elL', 'waL', 'shR', 'elR', 'waR', 'hipL', 'knL', 'anL', 'hipR', 'knR', 'anR'];
+const AVA = { sk: null, invBind: [], headO: [0, 0, 0], shared: null, sharedP: null, body: [], bodyP: [], heads: new Map(), workers: [], queue: [], seq: 0, local: null, localBusy: false, done: 0, total: 0, failed: false };
+const BIND_POSE = new Float32Array(26);
+(() => { const b = BIND_POSE; b[9] = 0.6; b[13] = -0.6; b[11] = -0.2; b[15] = -0.2; b[17] = 0.05; b[21] = -0.05; })();
+
+// ---------- bind skeleton (same bone maths as the game, posed in the A-pose) ----------
+function avInit() {
+  if (AVA.sk) return;
+  const p = { pose: BIND_POSE, M: {}, x: 0, y: 0, z: 0, facing: 0, s: 1, handL: new V3(), handR: new V3(), headP: new V3(), chestP: new V3() };
+  for (const k of [...AV_BONES, 'root', 'hips']) p.M[k] = m4.create();
+  updateSkeleton(p);
+  const Jp = {}, Mx = {};
+  for (const k of AV_BONES) { const m = p.M[k]; Jp[k] = [m[12], m[13], m[14]]; Mx[k] = Array.from(m); }
+  AVA.sk = { J: Jp, M: Mx };
+  AVA.headO = Jp.head.slice();
+  AVA.invBind = AV_BONES.map(k => { const m = p.M[k], o = m4.create();
+    // rigid inverse: transpose rotation, rotate negated translation
+    o[0] = m[0]; o[1] = m[4]; o[2] = m[8]; o[4] = m[1]; o[5] = m[5]; o[6] = m[9]; o[8] = m[2]; o[9] = m[6]; o[10] = m[10];
+    o[12] = -(m[0] * m[12] + m[1] * m[13] + m[2] * m[14]); o[13] = -(m[4] * m[12] + m[5] * m[13] + m[6] * m[14]); o[14] = -(m[8] * m[12] + m[9] * m[13] + m[10] * m[14]);
+    return o; });
+  avStartWorkers();
+}
+// ---------- worker pool (falls back to main-thread jobs if workers are unavailable) ----------
+function avStartWorkers() {
+  const n = clamp((navigator.hardwareConcurrency || 4) - 1, 1, 4);
+  try {
+    const src = 'const AV = (' + AVGEN.toString() + ')();\n' +
+      'onmessage = e => { const d = e.data; let res = null, err = null; try { res = AV.run(d.job); } catch (x) { err = String(x && x.stack || x); } postMessage({ id: d.id, res, err }, res ? AV.transfers(res) : []); };';
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    for (let i = 0; i < n; i++) {
+      const w = new Worker(url); w.task = null;
+      w.onmessage = e => { const t = w.task; w.task = null; if (t) { if (e.data.err) t.reject(new Error(e.data.err)); else t.resolve(e.data.res); } avPump(); };
+      w.onerror = e => { e.preventDefault && e.preventDefault(); avWorkerFail(w); };
+      AVA.workers.push(w);
+    }
+  } catch (e) { AVA.workers.length = 0; }
+  if (!AVA.workers.length) AVA.local = AVGEN();
+}
+function avWorkerFail(w) {
+  const t = w.task; w.task = null; w.dead = true; try { w.terminate(); } catch (e) { }
+  if (t) AVA.queue.unshift(t);
+  if (AVA.workers.every(x => x.dead)) { AVA.workers.length = 0; if (!AVA.local) AVA.local = AVGEN(); }
+  avPump();
+}
+function avJob(job, prio) {
+  AVA.total++;
+  return new Promise((resolve, reject) => {
+    const t = { id: ++AVA.seq, job, prio, resolve: r => { AVA.done++; resolve(r); }, reject: e => { AVA.done++; reject(e); } };
+    let i = AVA.queue.length; while (i > 0 && AVA.queue[i - 1].prio > prio) i--; AVA.queue.splice(i, 0, t);
+    avPump();
+  });
+}
+function avPump() {
+  for (const w of AVA.workers) { if (w.dead || w.task || !AVA.queue.length) continue; const t = AVA.queue.shift(); w.task = t; w.postMessage({ id: t.id, job: t.job }); }
+  if (AVA.local && !AVA.localBusy && AVA.queue.length) {
+    AVA.localBusy = true;
+    setTimeout(() => { const t = AVA.queue.shift(); AVA.localBusy = false; if (t) { try { t.resolve(AVA.local.run(t.job)); } catch (e) { t.reject(e); } } avPump(); }, 0);
+  }
+}
+// upload every mesh in a job result to the GPU (keeps plain data such as eye params)
+function avUpload(o) {
+  if (!o || typeof o !== 'object' || ArrayBuffer.isView(o)) return o;
+  if (o.pos && o.idx) return makeCharMesh(o);
+  if (Array.isArray(o)) return o.map(avUpload);
+  const r = {}; for (const k in o) r[k] = avUpload(o[k]); return r;
+}
+function avFree(o) {
+  if (!o || typeof o !== 'object' || ArrayBuffer.isView(o)) return;
+  if (o.vao) return freeCharMesh(o);
+  if (Array.isArray(o)) o.forEach(avFree); else for (const k in o) avFree(o[k]);
+}
+function avShared() {
+  avInit();
+  if (!AVA.sharedP) AVA.sharedP = avJob({ kind: 'shared', sk: AVA.sk }, 0).then(r => { const S = AVA.shared = avUpload(r); S.head0.o = AVA.headO; S.eyesL = [S.eyes]; S.wristL = S.wrist.map(x => x[0]); S.wristR = S.wrist.map(x => x[1]); return S; });
+  return AVA.sharedP;
+}
+function avBody(type) {
+  avInit();
+  if (!AVA.bodyP[type]) AVA.bodyP[type] = avJob({ kind: 'body', sk: AVA.sk, type }, 1).then(r => {
+    const b = avUpload(r);
+    // split the left/right accessory pairs into per-side LOD lists
+    b.sleeveL = b.sleeve.map(x => x[0]); b.sleeveR = b.sleeve.map(x => x[1]); b.legL = b.legSleeve.map(x => x[0]); b.legR = b.legSleeve.map(x => x[1]);
+    return (AVA.body[type] = b);
+  });
+  return AVA.bodyP[type];
+}
+// unique head per look; kept in a small LRU cache
+function avHead(look, prio) {
+  avInit();
+  const key = look.key + (look.band ? '+b' : '');
+  let e = AVA.heads.get(key);
+  if (!e) {
+    e = { key, asset: null, used: 0 };
+    e.p = avJob({ kind: 'head', sk: AVA.sk, face: look.face, band: !!look.band }, prio === undefined ? 2 : prio).then(r => { e.asset = avUpload(r); e.asset.o = AVA.headO; avTrimHeads(); return e.asset; })
+      .catch(err => { console.warn('head sculpt failed', err); return null; });
+    AVA.heads.set(key, e);
+  }
+  e.used = performance.now();
+  return e;
+}
+function avTrimHeads() {
+  const keep = new Set(); for (const p of [...(GAME.all || []), ...(GAME.refs || [])]) if (p.headKey) keep.add(p.headKey);
+  const list = [...AVA.heads.values()].filter(e => e.asset && !keep.has(e.key)).sort((a, b) => a.used - b.used);
+  while (AVA.heads.size > 24 && list.length) { const e = list.shift(); avFree(e.asset); AVA.heads.delete(e.key); }
+}
+const avReady = () => !!(AVA.shared && AVA.body[0] && AVA.body[1] && AVA.body[2] && AVA.body[3]);
+function avPreload(onProgress) {
+  const all = [avShared(), avBody(0), avBody(1), avBody(2), avBody(3)];
+  let n = 0; all.forEach(p => p.then(() => { n++; if (onProgress) onProgress(n / all.length); }));
+  return Promise.all(all);
+}
+
+// ---------- looks: deterministic per player (independent of the ratings RNG) ----------
+const HAIR_STYLES = [['bald', 'buzz', 'buzz'], ['crop', 'fade', 'waves'], ['crop', 'fade', 'twists'], ['afro', 'afro', 'locs'], ['hightop', 'fade', 'bun'], ['braids', 'locs', 'braids']];
+const EYE_COLS = ['#2a1609', '#3a1f0d', '#24140b', '#4a2c14', '#5b4223', '#3e4a32', '#45586a'];
+function makeLook(d, seed, opt = {}) {
+  const rng = mulberry32(seed), g = () => (rng() + rng() + rng() - 1.5) * 1.2;
+  const face = { seed: Math.floor(rng() * 1e6) };
+  for (const k of ['hw', 'hl', 'hh', 'jw', 'ed', 'ey', 'nw', 'nl', 'np', 'nb', 'nt', 'mw', 'lu', 'll', 'ch', 'cp', 'cw', 'br', 'ck', 'cf', 'lh', 'et', 'ea', 'eo', 'by', 'bt']) face[k] = clamp(g(), -1.6, 1.6);
+  const lum = lumHex(d.skin);
+  // darker complexions skew to fuller lips / broader noses, lighter ones to narrower features (soft bias only)
+  face.nw += (0.45 - lum) * 1.2; face.lu += (0.45 - lum) * 1.4; face.ll += (0.45 - lum) * 1.2;
+  const hs = HAIR_STYLES[d.hair % HAIR_STYLES.length];
+  face.hair = opt.hair || hs[Math.floor(rng() * hs.length)];
+  face.hr = face.hair === 'bald' ? 0 : clamp(g() * 0.7, -0.5, 1);
+  let beard = 'none';
+  if (d.beard) beard = ['stubble', 'goatee', 'beard', 'full', 'mustache', 'beard'][Math.floor(rng() * 6)];
+  else if (rng() < 0.3) beard = 'stubble';
+  face.beard = opt.beard || beard;
+  const posBody = { PG: 0, SG: 0, SF: 1, PF: 2, C: 2 }[d.pos];
+  let body = opt.body !== undefined ? opt.body : posBody === undefined ? 1 : posBody;
+  if (opt.body === undefined && rng() < 0.25) body = clamp(body + (rng() < 0.5 ? -1 : 1), 0, 2);
+  face.btype = body;
+  const look = {
+    key: 'k' + seed, face, body, band: !!d.headband, eye: EYE_COLS[Math.floor(rng() * (lum > 0.55 ? EYE_COLS.length : 4))],
+    wrist: rng() < 0.35 ? 1 + Math.floor(rng() * 3) : 0, ref: !!opt.ref,
+    lip: shadeHex(d.skin, lum > 0.5 ? -0.12 : -0.22),
+  };
+  return look;
+}
+function lumHex(h) { const c = hex2rgb(h); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; }
+
+// ---------- per-frame: bone palette, eye look-at, LOD ----------
+function avBones(p) {
+  const X = p.M, B = p.bones, t = _m[2];
+  for (let b = 0; b < 17; b++) { m4.mul(t, X[AV_BONES[b]], AVA.invBind[b]); B.set(t, b * 16); }
+  const hd = p.headAsset || (AVA.shared && AVA.shared.head0), e = hd ? hd.eyes : [0.032, 0.1185, 0.06, 0.0122], H = X.head;
+  // look target: ball (or camera in close-ups), expressed in head space
+  let tx = R.camPos[0], ty = R.camPos[1], tz = R.camPos[2];
+  if (!CAM.cine && GAME.ball && GAME.ball.holder !== p) { tx = GAME.ball.pos.x; ty = GAME.ball.pos.y; tz = GAME.ball.pos.z; }
+  const hx = H[12] + H[4] * 0.12, hy = H[13] + H[5] * 0.12, hz = H[14] + H[6] * 0.12, dx = tx - hx, dy = ty - hy, dz = tz - hz;
+  const lx = dx * H[0] + dy * H[1] + dz * H[2], ly = dx * H[4] + dy * H[5] + dz * H[6], lz = dx * H[8] + dy * H[9] + dz * H[10];
+  let yaw = lz > 0 ? clamp(Math.atan2(lx, lz), -0.45, 0.45) : 0, pitch = lz > 0 ? clamp(-Math.atan2(ly, Math.hypot(lx, lz)), -0.3, 0.35) : 0;
+  p.eyeYaw = damp(p.eyeYaw || 0, yaw, 18, 1 / 60); p.eyePitch = damp(p.eyePitch || 0, pitch, 18, 1 / 60);
+  for (let i = 0; i < 2; i++) {
+    const s = i ? -1 : 1; m4.trs(_m[3], s * e[0], e[1], e[2], p.eyePitch, p.eyeYaw, 0); m4.mul(t, H, _m[3]); B.set(t, (17 + i) * 16);
+  }
+}
+// projected height in pixels -> body LOD and (finer-thresholded) head LOD
+function avLod(p) {
+  const c = R.camPos, d = Math.hypot(p.chestP.x - c[0], p.chestP.y - c[1], p.chestP.z - c[2]) || 1;
+  const px = p.H * R.proj[5] * R.H / (2 * d);
+  p.lodB = px > 520 ? 0 : px > 160 ? 1 : 2; p.lodH = px > 1100 ? 0 : px > 300 ? 1 : 2;
+}
+// ===== 06_avgen.js =====
+// ---------------------------------------------------------------------------
+// Character sculpting: signed-distance anatomy polygonised with surface nets
+// (bodies, kit, hands, shoes, eyes and a unique head per player). Fully
+// self-contained (no outer references) so the same code runs in a Web Worker.
+// ---------------------------------------------------------------------------
+function AVGEN() {
+  const PI = Math.PI;
+  const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+  const mix = (a, b, t) => a + (b - a) * t;
+  const sstep = (a, b, x) => { let t = (x - a) / (b - a); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); };
+  const len3 = (x, y, z) => Math.sqrt(x * x + y * y + z * z);
+  const B = { pel: 0, abd: 1, chest: 2, neck: 3, head: 4, shL: 5, elL: 6, waL: 7, shR: 8, elR: 9, waR: 10, hipL: 11, knL: 12, anL: 13, hipR: 14, knR: 15, anR: 16, eyeL: 17, eyeR: 18 };
+  const MIRB = [0, 1, 2, 3, 4, 8, 9, 10, 5, 6, 7, 14, 15, 16, 11, 12, 13, 18, 17];
+
+  // ---------- value noise ----------
+  function hash3(i, j, k) { let h = (Math.imul(i, 374761393) + Math.imul(j, 668265263) + Math.imul(k, 1274126177)) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); h ^= h >>> 16; return (h >>> 0) / 4294967296; }
+  function noise(x, y, z) {
+    const i = Math.floor(x), j = Math.floor(y), k = Math.floor(z);
+    let u = x - i, v = y - j, w = z - k; u = u * u * (3 - 2 * u); v = v * v * (3 - 2 * v); w = w * w * (3 - 2 * w);
+    const a = hash3(i, j, k), b = hash3(i + 1, j, k), c = hash3(i, j + 1, k), d = hash3(i + 1, j + 1, k);
+    const e = hash3(i, j, k + 1), f = hash3(i + 1, j, k + 1), g = hash3(i, j + 1, k + 1), h = hash3(i + 1, j + 1, k + 1);
+    const x1 = a + (b - a) * u, x2 = c + (d - c) * u, x3 = e + (f - e) * u, x4 = g + (h - g) * u;
+    const y1 = x1 + (x2 - x1) * v, y2 = x3 + (x4 - x3) * v; return y1 + (y2 - y1) * w;
+  }
+  function rng(seed) { let a = seed | 0; return () => { a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+  // ---------- rotations (rows = local axes in world space; same convention as m4.trs) ----------
+  function rotM(rx, ry, rz) {
+    const cx = Math.cos(rx), sx = Math.sin(rx), cy = Math.cos(ry), sy = Math.sin(ry), cz = Math.cos(rz), sz = Math.sin(rz);
+    return [cy * cz + sy * sx * sz, cx * sz, -sy * cz + cy * sx * sz, -cy * sz + sy * sx * cz, cx * cz, sy * sz + cy * sx * cz, sy * cx, -sx, cy * cx];
+  }
+  function frameY(dx, dy, dz) {
+    let l = len3(dx, dy, dz); dx /= l; dy /= l; dz /= l;
+    let rx = 1, ry = 0, rz = 0; if (Math.abs(dx) > 0.9) { rx = 0; rz = 1; }
+    const dp = rx * dx + ry * dy + rz * dz; let xx = rx - dp * dx, xy = ry - dp * dy, xz = rz - dp * dz; l = len3(xx, xy, xz); xx /= l; xy /= l; xz /= l;
+    return [xx, xy, xz, dx, dy, dz, xy * dz - xz * dy, xz * dx - xx * dz, xx * dy - xy * dx];
+  }
+
+  // ---------- primitives ----------
+  function mk(t) {
+    return { t, o: 0, k: 0, cx: 0, cy: 0, cz: 0, br: 0, r0: 0, r1: 0, rx: 0, ry: 0, rz: 0, m: null, ax: 0, ay: 0, az: 0, bax: 0, bay: 0, baz: 0,
+      l2: 1, rr: 0, a2: 1, il2: 1, na: 0, nf: 0, ns: 0, b0: 0, w0: 1, b1: 0, w1: 0, wo: 0, tag: 0, side: 0, zc: 0, cu: 1, su: 0, cl: 1, sl: 0, ct: 1, st: 0, fn: null };
+  }
+  const Sp = (x, y, z, r, k) => { const q = mk(0); q.cx = x; q.cy = y; q.cz = z; q.r0 = r; q.br = r; q.k = k; return q; };
+  const El = (x, y, z, rx, ry, rz, k, m) => { const q = mk(1); q.cx = x; q.cy = y; q.cz = z; q.rx = rx; q.ry = ry; q.rz = rz; q.m = m || null; q.br = Math.max(rx, ry, rz); q.k = k; return q; };
+  const Cn = (ax, ay, az, bx, by, bz, ra, rb, k) => {
+    const q = mk(2); q.ax = ax; q.ay = ay; q.az = az; const X = bx - ax, Y = by - ay, Z = bz - az; q.bax = X; q.bay = Y; q.baz = Z;
+    q.l2 = X * X + Y * Y + Z * Z; q.rr = ra - rb; q.a2 = q.l2 - q.rr * q.rr; q.il2 = 1 / q.l2; q.r0 = ra; q.r1 = rb;
+    q.cx = (ax + bx) / 2; q.cy = (ay + by) / 2; q.cz = (az + bz) / 2; q.br = Math.sqrt(q.l2) / 2 + Math.max(ra, rb); q.k = k; return q;
+  };
+  const Bx = (x, y, z, hx, hy, hz, r, k, m) => { const q = mk(3); q.cx = x; q.cy = y; q.cz = z; q.rx = hx - r; q.ry = hy - r; q.rz = hz - r; q.r0 = r; q.m = m || null; q.br = len3(hx, hy, hz); q.k = k; return q; };
+  const EyeOpen = (x, y, z, rIn, side, zc, thU, thL, tilt, k) => {
+    const q = mk(5); q.cx = x; q.cy = y; q.cz = z; q.r0 = rIn; q.side = side; q.zc = zc; q.cu = Math.cos(thU); q.su = Math.sin(thU);
+    q.cl = Math.cos(thL); q.sl = Math.sin(thL); q.ct = Math.cos(tilt); q.st = Math.sin(tilt); q.br = rIn; q.k = k; return q;
+  };
+  const Fn = (x, y, z, br, k, fn) => { const q = mk(7); q.cx = x; q.cy = y; q.cz = z; q.br = br; q.k = k; q.fn = fn; return q; };
+  const sub = q => { q.o = 1; return q; };
+  function pd(q, x, y, z) {
+    let d;
+    switch (q.t) {
+      case 0: d = len3(x - q.cx, y - q.cy, z - q.cz) - q.r0; break;
+      case 1: {
+        let px = x - q.cx, py = y - q.cy, pz = z - q.cz; const m = q.m;
+        if (m) { const a = m[0] * px + m[1] * py + m[2] * pz, b = m[3] * px + m[4] * py + m[5] * pz, c = m[6] * px + m[7] * py + m[8] * pz; px = a; py = b; pz = c; }
+        const ix = px / q.rx, iy = py / q.ry, iz = pz / q.rz, k0 = Math.sqrt(ix * ix + iy * iy + iz * iz);
+        const jx = ix / q.rx, jy = iy / q.ry, jz = iz / q.rz, k1 = Math.sqrt(jx * jx + jy * jy + jz * jz);
+        d = k1 > 1e-9 ? k0 * (k0 - 1) / k1 : -Math.min(q.rx, q.ry, q.rz); break;
+      }
+      case 2: {
+        const pax = x - q.ax, pay = y - q.ay, paz = z - q.az, l2 = q.l2;
+        const yv = pax * q.bax + pay * q.bay + paz * q.baz, zv = yv - l2;
+        const vx = pax * l2 - q.bax * yv, vy = pay * l2 - q.bay * yv, vz = paz * l2 - q.baz * yv;
+        const x2 = vx * vx + vy * vy + vz * vz, y2 = yv * yv * l2, z2 = zv * zv * l2, kk = Math.sign(q.rr) * q.rr * q.rr * x2;
+        if (Math.sign(zv) * q.a2 * z2 > kk) d = Math.sqrt(x2 + z2) * q.il2 - q.r1;
+        else if (Math.sign(yv) * q.a2 * y2 < kk) d = Math.sqrt(x2 + y2) * q.il2 - q.r0;
+        else d = (Math.sqrt(x2 * q.a2 * q.il2) + yv * q.rr) * q.il2 - q.r0;
+        break;
+      }
+      case 3: {
+        let px = x - q.cx, py = y - q.cy, pz = z - q.cz; const m = q.m;
+        if (m) { const a = m[0] * px + m[1] * py + m[2] * pz, b = m[3] * px + m[4] * py + m[5] * pz, c = m[6] * px + m[7] * py + m[8] * pz; px = a; py = b; pz = c; }
+        const qx = Math.abs(px) - q.rx, qy = Math.abs(py) - q.ry, qz = Math.abs(pz) - q.rz;
+        d = len3(Math.max(qx, 0), Math.max(qy, 0), Math.max(qz, 0)) + Math.min(Math.max(qx, qy, qz), 0) - q.r0; break;
+      }
+      case 5: {
+        const px = x - q.cx, py = y - q.cy, pz = z - q.cz;
+        const ry = q.ct * py - q.side * q.st * px, dz = pz - q.zc;
+        const up = ry * q.cu - dz * q.su, lo = -ry * q.cl - dz * q.sl;
+        d = Math.max(Math.max(up, lo, -dz), len3(px, py, pz) - q.r0); break;
+      }
+      default: d = q.fn(x, y, z);
+    }
+    if (q.na) d -= q.na * (noise(x * q.nf + q.ns, y * q.nf, z * q.nf + q.ns * 0.37) * 2 - 1);
+    return d;
+  }
+  // signed distance of a primitive list (ordered CSG with smooth blends, bounding-sphere culled)
+  function ev(P, x, y, z) {
+    let d = 1e9;
+    for (let i = 0, n = P.length; i < n; i++) {
+      const q = P[i]; if (q.wo) continue;
+      const ex = x - q.cx, ey = y - q.cy, ez = z - q.cz, lb = Math.sqrt(ex * ex + ey * ey + ez * ez) - q.br - q.na;
+      if (q.o === 0) {
+        if (lb >= d + q.k) continue;
+        const di = pd(q, x, y, z);
+        if (q.k > 0) { const h = q.k - Math.abs(d - di); d = (d < di ? d : di) - (h > 0 ? h * h * 0.25 / q.k : 0); } else if (di < d) d = di;
+      } else {
+        if (lb >= q.k - d) continue;
+        const di = -pd(q, x, y, z);
+        if (q.k > 0) { const h = q.k - Math.abs(d - di); d = (d > di ? d : di) + (h > 0 ? h * h * 0.25 / q.k : 0); } else if (di > d) d = di;
+      }
+    }
+    return d;
+  }
+
+  // ---------- surface nets (narrow band) ----------
+  const EDG = [0, 1, 2, 3, 4, 5, 6, 7, 0, 2, 1, 3, 4, 6, 5, 7, 0, 4, 1, 5, 2, 6, 3, 7];
+  function polygonize(f, bx0, by0, bz0, bx1, by1, bz1, h) {
+    const nx = Math.ceil((bx1 - bx0) / h) + 1, ny = Math.ceil((by1 - by0) / h) + 1, nz = Math.ceil((bz1 - bz0) / h) + 1;
+    const sy = nx, sz = nx * ny, N = nx * ny * nz, F = new Float32Array(N), K = new Uint8Array(N);
+    const BS = 4, cbx = Math.ceil((nx - 1) / BS), cby = Math.ceil((ny - 1) / BS), cbz = Math.ceil((nz - 1) / BS);
+    const cx = cbx + 1, cxy = cx * (cby + 1), C = new Float32Array(cxy * (cbz + 1));
+    for (let k = 0; k <= cbz; k++) for (let j = 0; j <= cby; j++) for (let i = 0; i <= cbx; i++) {
+      const gi = Math.min(i * BS, nx - 1), gj = Math.min(j * BS, ny - 1), gk = Math.min(k * BS, nz - 1), g = gi + gj * sy + gk * sz;
+      const v = K[g] ? F[g] : f(bx0 + gi * h, by0 + gj * h, bz0 + gk * h);
+      C[i + j * cx + k * cxy] = v; F[g] = v; K[g] = 1;
+    }
+    const thr = BS * h * 0.866 * 1.8 + h, blocks = [];
+    for (let k = 0; k < cbz; k++) for (let j = 0; j < cby; j++) for (let i = 0; i < cbx; i++) {
+      let m = 1e9;
+      for (let c = 0; c < 8; c++) { const v = C[(i + (c & 1)) + (j + ((c >> 1) & 1)) * cx + (k + (c >> 2)) * cxy]; const a = v < 0 ? -v : v; if (a < m) m = a; }
+      if (m >= thr) continue;
+      blocks.push(i, j, k);
+      const i0 = i * BS, i1 = Math.min(i0 + BS, nx - 1), j0 = j * BS, j1 = Math.min(j0 + BS, ny - 1), k0 = k * BS, k1 = Math.min(k0 + BS, nz - 1);
+      for (let kk = k0; kk <= k1; kk++) for (let jj = j0; jj <= j1; jj++) {
+        let g = i0 + jj * sy + kk * sz;
+        for (let ii = i0; ii <= i1; ii++, g++) { if (K[g]) continue; F[g] = f(bx0 + ii * h, by0 + jj * h, bz0 + kk * h); K[g] = 1; }
+      }
+    }
+    for (let kk = 0; kk < nz; kk++) for (let jj = 0; jj < ny; jj++) {
+      let g = jj * sy + kk * sz;
+      for (let ii = 0; ii < nx; ii++, g++) if (!K[g]) F[g] = C[Math.round(ii / BS) + Math.round(jj / BS) * cx + Math.round(kk / BS) * cxy];
+    }
+    const cnx = nx - 1, cny = ny - 1, csy = cnx, csz = cnx * cny, CV = new Int32Array(cnx * cny * (nz - 1)).fill(-1);
+    const pos = [], cells = [], cv = new Float32Array(8);
+    for (let b = 0; b < blocks.length; b += 3) {
+      const i0 = blocks[b] * BS, j0 = blocks[b + 1] * BS, k0 = blocks[b + 2] * BS;
+      const i1 = Math.min(i0 + BS, cnx), j1 = Math.min(j0 + BS, cny), k1 = Math.min(k0 + BS, nz - 1);
+      for (let kk = k0; kk < k1; kk++) for (let jj = j0; jj < j1; jj++) for (let ii = i0; ii < i1; ii++) {
+        const g = ii + jj * sy + kk * sz; let mask = 0;
+        for (let c = 0; c < 8; c++) { const v = F[g + (c & 1) + ((c >> 1) & 1) * sy + (c >> 2) * sz]; cv[c] = v; if (v < 0) mask |= 1 << c; }
+        if (mask === 0 || mask === 255) continue;
+        let px = 0, py = 0, pz = 0, n = 0;
+        for (let e = 0; e < 24; e += 2) {
+          const a = EDG[e], bq = EDG[e + 1], va = cv[a], vb = cv[bq];
+          if ((va < 0) === (vb < 0)) continue;
+          const t = va / (va - vb), ax = a & 1, ay = (a >> 1) & 1, az = a >> 2;
+          px += ax + ((bq & 1) - ax) * t; py += ay + (((bq >> 1) & 1) - ay) * t; pz += az + ((bq >> 2) - az) * t; n++;
+        }
+        CV[ii + jj * csy + kk * csz] = pos.length / 3;
+        pos.push(bx0 + (ii + px / n) * h, by0 + (jj + py / n) * h, bz0 + (kk + pz / n) * h); cells.push(ii, jj, kk);
+      }
+    }
+    const tri = [];
+    const d2 = (a, b) => { const x = pos[a * 3] - pos[b * 3], y = pos[a * 3 + 1] - pos[b * 3 + 1], z = pos[a * 3 + 2] - pos[b * 3 + 2]; return x * x + y * y + z * z; };
+    const quad = (a, b, c, d, flip) => {
+      if (a < 0 || b < 0 || c < 0 || d < 0) return;
+      if (flip) { const t = b; b = d; d = t; }
+      if (d2(a, c) <= d2(b, d)) tri.push(a, b, c, a, c, d); else tri.push(a, b, d, b, c, d);
+    };
+    for (let n = 0; n < cells.length; n += 3) {
+      const ii = cells[n], jj = cells[n + 1], kk = cells[n + 2], g = ii + jj * sy + kk * sz, ci = ii + jj * csy + kk * csz, in0 = F[g] < 0;
+      if (jj > 0 && kk > 0 && in0 !== (F[g + 1] < 0)) quad(CV[ci - csy - csz], CV[ci - csz], CV[ci], CV[ci - csy], !in0);
+      if (ii > 0 && kk > 0 && in0 !== (F[g + sy] < 0)) quad(CV[ci - 1 - csz], CV[ci - 1], CV[ci], CV[ci - csz], !in0);
+      if (ii > 0 && jj > 0 && in0 !== (F[g + sz] < 0)) quad(CV[ci - 1 - csy], CV[ci - csy], CV[ci], CV[ci - 1], !in0);
+    }
+    return { pos, tri };
+  }
+  // pull vertices onto the true surface, then normals from the field gradient
+  function refine(f, pos, h, iters) {
+    const e = h * 0.2;
+    for (let i = 0; i < pos.length; i += 3) {
+      let x = pos[i], y = pos[i + 1], z = pos[i + 2];
+      for (let it = 0; it < iters; it++) {
+        const d = f(x, y, z), f0 = f(x + e, y - e, z - e), f1 = f(x - e, y - e, z + e), f2 = f(x - e, y + e, z - e), f3 = f(x + e, y + e, z + e);
+        let gx = f0 - f1 - f2 + f3, gy = -f0 - f1 + f2 + f3, gz = -f0 + f1 - f2 + f3; const gl = len3(gx, gy, gz);
+        if (gl < 1e-12) break; const mv = clamp(d, -h * 0.6, h * 0.6) / gl; x -= gx * mv; y -= gy * mv; z -= gz * mv;
+      }
+      pos[i] = x; pos[i + 1] = y; pos[i + 2] = z;
+    }
+  }
+  function normals(f, pos, e) {
+    const n = new Float32Array(pos.length);
+    for (let i = 0; i < pos.length; i += 3) {
+      const x = pos[i], y = pos[i + 1], z = pos[i + 2];
+      const f0 = f(x + e, y - e, z - e), f1 = f(x - e, y - e, z + e), f2 = f(x - e, y + e, z - e), f3 = f(x + e, y + e, z + e);
+      const gx = f0 - f1 - f2 + f3, gy = -f0 - f1 + f2 + f3, gz = -f0 + f1 - f2 + f3, l = len3(gx, gy, gz) || 1;
+      n[i] = gx / l; n[i + 1] = gy / l; n[i + 2] = gz / l;
+    }
+    return n;
+  }
+  function occlusion(f, pos, nrm, d0, d1, kao) {
+    const ao = new Float32Array(pos.length / 3);
+    for (let v = 0, i = 0; i < pos.length; i += 3, v++) {
+      let occ = 0, sc = 1;
+      for (let s = 0; s < 5; s++) { const hh = d0 + (d1 - d0) * s / 4; occ += (hh - f(pos[i] + nrm[i] * hh, pos[i + 1] + nrm[i + 1] * hh, pos[i + 2] + nrm[i + 2] * hh)) * sc; sc *= 0.72; }
+      ao[v] = clamp(1 - kao * occ / d1, 0.12, 1);
+    }
+    return ao;
+  }
+  // clip a mesh against cf(p) < 0 (keep side), splitting straddling triangles
+  function clip(pos, tri, cf) {
+    const n0 = pos.length / 3, c = [];
+    for (let i = 0; i < n0; i++) c.push(cf(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]));
+    const P = pos.slice(), T = [], em = new Map();
+    const mid = (a, b) => {
+      const key = a < b ? a * 4194304 + b : b * 4194304 + a; let v = em.get(key); if (v !== undefined) return v;
+      const t = c[a] / (c[a] - c[b]); v = P.length / 3;
+      P.push(P[a * 3] + (P[b * 3] - P[a * 3]) * t, P[a * 3 + 1] + (P[b * 3 + 1] - P[a * 3 + 1]) * t, P[a * 3 + 2] + (P[b * 3 + 2] - P[a * 3 + 2]) * t);
+      c.push(0); em.set(key, v); return v;
+    };
+    for (let i = 0; i < tri.length; i += 3) {
+      const a = tri[i], b = tri[i + 1], d = tri[i + 2], ka = c[a] < 0, kb = c[b] < 0, kd = c[d] < 0, nk = ka + kb + kd;
+      if (nk === 3) { T.push(a, b, d); continue; } if (nk === 0) continue;
+      let A, Bv, D;
+      if (nk === 1) { if (ka) { A = a; Bv = b; D = d; } else if (kb) { A = b; Bv = d; D = a; } else { A = d; Bv = a; D = b; } T.push(A, mid(A, Bv), mid(A, D)); }
+      else { if (!ka) { A = a; Bv = b; D = d; } else if (!kb) { A = b; Bv = d; D = a; } else { A = d; Bv = a; D = b; } const m1 = mid(A, Bv), m2 = mid(D, A); T.push(Bv, D, m2, Bv, m2, m1); }
+    }
+    return compact(P, T);
+  }
+  function compact(P, T) {
+    const map = new Int32Array(P.length / 3).fill(-1), np = [], nt = [];
+    for (const v of T) { if (map[v] < 0) { map[v] = np.length / 3; np.push(P[v * 3], P[v * 3 + 1], P[v * 3 + 2]); } nt.push(map[v]); }
+    return { pos: np, tri: nt };
+  }
+  function dropTris(pos, tri, test) {
+    const T = [];
+    for (let i = 0; i < tri.length; i += 3) if (!test(tri[i], tri[i + 1], tri[i + 2])) T.push(tri[i], tri[i + 1], tri[i + 2]);
+    return compact(pos, T);
+  }
+
+  // ---------- skin weights from primitive membership ----------
+  function weights(P, pos, W) {
+    const n = pos.length / 3, bi = new Uint8Array(n * 4), bw = new Uint8Array(n * 4), acc = new Float64Array(24), dd = new Float64Array(P.length);
+    for (let v = 0; v < n; v++) {
+      const x = pos[v * 3], y = pos[v * 3 + 1], z = pos[v * 3 + 2]; let dmin = 1e9;
+      for (let i = 0; i < P.length; i++) {
+        const q = P[i]; dd[i] = 1e9; if (q.o || q.b0 < 0) continue;
+        const lb = len3(x - q.cx, y - q.cy, z - q.cz) - q.br - q.na; if (lb > dmin + W) continue;
+        const d = pd(q, x, y, z); dd[i] = d; if (d < dmin) dmin = d;
+      }
+      acc.fill(0);
+      for (let i = 0; i < P.length; i++) { const t = 1 - (dd[i] - dmin) / W; if (t <= 0) continue; const w = t * t, q = P[i]; acc[q.b0] += w * q.w0; if (q.w1) acc[q.b1] += w * q.w1; }
+      packWeights(acc, bi, bw, v);
+    }
+    return { bi, bw };
+  }
+  function packWeights(acc, bi, bw, v) {
+    const idx = [0, 0, 0, 0], val = [0, 0, 0, 0];
+    for (let b = 0; b < acc.length; b++) {
+      const w = acc[b]; if (w <= val[3]) continue;
+      let k = 3; while (k > 0 && val[k - 1] < w) { val[k] = val[k - 1]; idx[k] = idx[k - 1]; k--; }
+      val[k] = w; idx[k] = b;
+    }
+    const s = val[0] + val[1] + val[2] + val[3] || 1; let tot = 0;
+    for (let k = 0; k < 4; k++) { bi[v * 4 + k] = idx[k]; const q = Math.round(val[k] / s * 255); bw[v * 4 + k] = q; tot += q; }
+    bw[v * 4] += 255 - tot;
+  }
+  function rigidWeights(n, b0, b1, fn, pos) {
+    const bi = new Uint8Array(n * 4), bw = new Uint8Array(n * 4);
+    for (let v = 0; v < n; v++) {
+      const t = fn ? clamp(fn(pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]), 0, 1) : 0, q = Math.round(t * 255);
+      bi[v * 4] = b0; bi[v * 4 + 1] = b1; bw[v * 4] = 255 - q; bw[v * 4 + 1] = q;
+    }
+    return { bi, bw };
+  }
+
+  // ---------- mesh assembly ----------
+  function meshOut(pos, tri, nrm, uv, col, bi, bw) {
+    const n = pos.length / 3;
+    return { pos: Float32Array.from(pos), nrm: nrm instanceof Float32Array ? nrm : Float32Array.from(nrm), uv: uv || new Float32Array(n * 2), col, bi, bw,
+      idx: n > 65535 ? Uint32Array.from(tri) : Uint16Array.from(tri) };
+  }
+  function colors(n, fn) { const c = new Uint8Array(n * 4); for (let v = 0; v < n; v++) { const r = fn(v); c[v * 4] = clamp(r[0], 0, 1) * 255; c[v * 4 + 1] = clamp(r[1], 0, 1) * 255; c[v * 4 + 2] = clamp(r[2], 0, 1) * 255; c[v * 4 + 3] = 255; } return c; }
+  function xform(m, M) { // apply column-major 4x4 to positions + normals in place
+    const p = m.pos, n = m.nrm;
+    for (let i = 0; i < p.length; i += 3) {
+      const x = p[i], y = p[i + 1], z = p[i + 2];
+      p[i] = M[0] * x + M[4] * y + M[8] * z + M[12]; p[i + 1] = M[1] * x + M[5] * y + M[9] * z + M[13]; p[i + 2] = M[2] * x + M[6] * y + M[10] * z + M[14];
+      const a = n[i], b = n[i + 1], c = n[i + 2];
+      n[i] = M[0] * a + M[4] * b + M[8] * c; n[i + 1] = M[1] * a + M[5] * b + M[9] * c; n[i + 2] = M[2] * a + M[6] * b + M[10] * c;
+    }
+    return m;
+  }
+  function mirror(m) {
+    const n = m.pos.length / 3, o = { pos: m.pos.slice(), nrm: m.nrm.slice(), uv: m.uv.slice(), col: m.col.slice(), bi: m.bi.slice(), bw: m.bw.slice(), idx: m.idx.slice() };
+    for (let i = 0; i < n; i++) { o.pos[i * 3] = -o.pos[i * 3]; o.nrm[i * 3] = -o.nrm[i * 3]; for (let k = 0; k < 4; k++) o.bi[i * 4 + k] = MIRB[o.bi[i * 4 + k]]; }
+    for (let i = 0; i < o.idx.length; i += 3) { const t = o.idx[i + 1]; o.idx[i + 1] = o.idx[i + 2]; o.idx[i + 2] = t; }
+    return o;
+  }
+  function merge(a, b) {
+    const na = a.pos.length / 3, n = na + b.pos.length / 3, cat = (T, x, y) => { const r = new T(x.length + y.length); r.set(x); r.set(y, x.length); return r; };
+    const idx = n > 65535 ? new Uint32Array(a.idx.length + b.idx.length) : new Uint16Array(a.idx.length + b.idx.length);
+    idx.set(a.idx); for (let i = 0; i < b.idx.length; i++) idx[a.idx.length + i] = b.idx[i] + na;
+    return { pos: cat(Float32Array, a.pos, b.pos), nrm: cat(Float32Array, a.nrm, b.nrm), uv: cat(Float32Array, a.uv, b.uv), col: cat(Uint8Array, a.col, b.col), bi: cat(Uint8Array, a.bi, b.bi), bw: cat(Uint8Array, a.bw, b.bw), idx };
+  }
+
+  // =====================================================================
+  // BODY: muscles laid out on the bind skeleton (A-pose), per body type
+  // =====================================================================
+  const T_TORSO = 1, T_PELVIS = 2, T_THIGH = 3, T_SHIN = 4, T_UARM = 5, T_FARM = 6, T_NECK = 7, T_DELT = 8;
+  function bodyPrims(sk, T) {
+    const J = sk.J, L = [], m = T.mass, sw = T.sh, wa = T.wa, lr = T.limb;
+    const add = (q, tag, side, b0, b1, t) => { q.tag = tag; q.side = side; q.b0 = b0; q.b1 = b1 === undefined ? b0 : b1; q.w1 = t || 0; q.w0 = 1 - q.w1; L.push(q); return q; };
+    const yp = J.pel[1], yc = J.chest[1];
+    // pelvis, glutes
+    add(El(0, yp - 0.025, -0.01, 0.15 * wa, 0.1, 0.106 * wa, 0.045), T_PELVIS, 0, B.pel);
+    for (const s of [1, -1]) {
+      add(El(s * 0.066, yp - 0.06, -0.06, 0.08 * m, 0.094, 0.07 * m, 0.035), T_PELVIS, s, B.pel, s > 0 ? B.hipL : B.hipR, 0.4);
+      add(El(s * 0.072, yp - 0.07, 0.032, 0.058, 0.07, 0.048, 0.035), T_PELVIS, s, B.pel, s > 0 ? B.hipL : B.hipR, 0.5);
+    }
+    // waist, abs, obliques
+    add(El(0, yp + 0.1, -0.008, 0.126 * wa, 0.115, 0.095 * wa, 0.045), T_TORSO, 0, B.abd, B.pel, 0.35);
+    add(El(0, yp + 0.165, 0.028, 0.096, 0.13, 0.06 * wa, 0.035), T_TORSO, 0, B.abd);
+    for (const s of [1, -1]) add(El(s * 0.1 * wa, yp + 0.11, 0.0, 0.043, 0.1, 0.075, 0.035), T_TORSO, s, B.abd);
+    // ribcage, chest, back
+    add(El(0, yc + 0.1, -0.01, 0.156 * sw * Math.pow(m, 0.3), 0.172, 0.113 * Math.sqrt(m), 0.045), T_TORSO, 0, B.chest);
+    for (const s of [1, -1]) {
+      add(El(s * 0.078, yc + 0.158, 0.062 + 0.01 * (m - 1), 0.088 * m, 0.052 * m, 0.034 * m, 0.03, rotM(0.12, 0, s * 0.2)), T_TORSO, s, B.chest, s > 0 ? B.shL : B.shR, 0.12);
+      add(El(s * 0.117 * sw, yc + 0.1, -0.042, 0.066 * m, 0.15, 0.068, 0.035), T_TORSO, s, B.chest);
+      add(El(s * 0.078, yc + 0.172, -0.074, 0.078, 0.088, 0.04, 0.035), T_TORSO, s, B.chest);
+      add(Cn(0, yc + 0.33, -0.036, s * 0.165 * sw, yc + 0.296, -0.016, 0.05 * Math.sqrt(m), 0.031, 0.035), T_TORSO, s, B.chest);
+      add(Cn(s * 0.03, yc + 0.292, 0.028, s * 0.168 * sw, yc + 0.296, 0.0, 0.021, 0.019, 0.022), T_TORSO, s, B.chest);
+    }
+    // neck
+    add(Cn(0, yc + 0.295, -0.016, 0, J.head[1] + 0.03, -0.03, 0.066 * T.neck, 0.05 * T.neck, 0.035), T_NECK, 0, B.neck, B.chest, 0.15);
+    for (const s of [1, -1]) add(Cn(s * 0.044, J.head[1] + 0.02, -0.02, s * 0.013, yc + 0.31, 0.04, 0.0125, 0.011, 0.022), T_NECK, s, B.neck);
+    { const q = add(Sp(0, J.head[1] + 0.02, -0.012, 0.045, 0.02), T_NECK, 0, B.head); q.wo = 1; }
+    add(Sp(0, J.head[1] - 0.018, 0.024 * T.neck, 0.0078, 0.012), T_NECK, 0, B.neck);
+    // arms
+    for (const s of [1, -1]) {
+      const S = s > 0 ? J.shL : J.shR, E = s > 0 ? J.elL : J.elR, W = s > 0 ? J.waL : J.waR;
+      const bS = s > 0 ? B.shL : B.shR, bE = s > 0 ? B.elL : B.elR, bW = s > 0 ? B.waL : B.waR;
+      const ax = E[0] - S[0], ay = E[1] - S[1], az = E[2] - S[2], fx = W[0] - E[0], fy = W[1] - E[1], fz = W[2] - E[2];
+      const FA = frameY(ax, ay, az), FF = frameY(fx, fy, fz), al = len3(ax, ay, az);
+      const at = t => [S[0] + ax * t, S[1] + ay * t, S[2] + az * t], ft = t => [E[0] + fx * t, E[1] + fy * t, E[2] + fz * t];
+      // deltoid
+      const dc = at(0.11); add(El(dc[0] + s * 0.012, dc[1] + 0.012, dc[2], 0.064 * m, 0.096, 0.068 * m, 0.028, FA), T_DELT, s, bS, B.chest, 0.28);
+      add(Cn(S[0], S[1], S[2], E[0], E[1], E[2], 0.061 * lr * Math.sqrt(m), 0.046 * lr, 0.022), T_UARM, s, bS);
+      const bc = at(0.56); add(El(bc[0], bc[1], bc[2] + 0.018, 0.031 * m, 0.075, 0.03 * m, 0.02, FA), T_UARM, s, bS);
+      const tc = at(0.42); add(El(tc[0], tc[1], tc[2] - 0.02, 0.033 * m, 0.09, 0.028 * m, 0.02, FA), T_UARM, s, bS);
+      add(Sp(E[0], E[1], E[2], 0.038 * lr, 0.02), T_UARM, s, bS, bE, 0.5);
+      add(Sp(E[0], E[1], E[2] - 0.02, 0.021, 0.015), T_UARM, s, bE, bS, 0.5);
+      add(Cn(E[0], E[1], E[2], W[0], W[1], W[2], 0.043 * lr, 0.028 * lr, 0.02), T_FARM, s, bE);
+      const mc = ft(0.3); add(El(mc[0] + s * 0.005, mc[1], mc[2], 0.041 * Math.sqrt(m), 0.085, 0.035, 0.02, FF), T_FARM, s, bE);
+      add(Sp(W[0], W[1], W[2], 0.025, 0.015), T_FARM, s, bE, bW, 0.5);
+      void al;
+    }
+    // legs
+    for (const s of [1, -1]) {
+      const H = s > 0 ? J.hipL : J.hipR, K = s > 0 ? J.knL : J.knR, A = s > 0 ? J.anL : J.anR;
+      const bH = s > 0 ? B.hipL : B.hipR, bK = s > 0 ? B.knL : B.knR, bA = s > 0 ? B.anL : B.anR;
+      const tx = K[0] - H[0], ty = K[1] - H[1], tz = K[2] - H[2], sx = A[0] - K[0], sy2 = A[1] - K[1], sz = A[2] - K[2];
+      const FT = frameY(tx, ty, tz), FS = frameY(sx, sy2, sz), th = t => [H[0] + tx * t, H[1] + ty * t, H[2] + tz * t], sh = t => [K[0] + sx * t, K[1] + sy2 * t, K[2] + sz * t];
+      add(Cn(H[0], H[1] + 0.02, H[2], K[0], K[1], K[2], 0.087 * lr * Math.sqrt(m), 0.055 * lr, 0.03), T_THIGH, s, bH);
+      let c = th(0.45); add(El(c[0], c[1], c[2] + 0.028, 0.065 * m, 0.2, 0.054 * m, 0.025, FT), T_THIGH, s, bH);
+      c = th(0.8); add(El(c[0] - s * 0.022, c[1], c[2] + 0.018, 0.035, 0.06, 0.033, 0.02, FT), T_THIGH, s, bH);
+      c = th(0.5); add(El(c[0] + s * 0.03, c[1], c[2], 0.04, 0.17, 0.05, 0.025, FT), T_THIGH, s, bH);
+      c = th(0.45); add(El(c[0], c[1], c[2] - 0.03, 0.057 * m, 0.19, 0.049 * m, 0.025, FT), T_THIGH, s, bH);
+      add(El(H[0] - s * 0.04, H[1] - 0.09, H[2], 0.047, 0.12, 0.057, 0.03), T_THIGH, s, bH, B.pel, 0.2);
+      add(Sp(K[0], K[1], K[2], 0.051 * lr, 0.02), T_SHIN, s, bH, bK, 0.5);
+      add(Sp(K[0], K[1] + 0.012, K[2] + 0.042, 0.023, 0.015), T_SHIN, s, bK, bH, 0.5);
+      add(Cn(K[0], K[1], K[2], A[0], A[1], A[2], 0.047 * lr, 0.031 * lr, 0.02), T_SHIN, s, bK);
+      c = sh(0.3); add(El(c[0], c[1], c[2] - 0.03, 0.047 * m, 0.115, 0.043 * m, 0.025, FS), T_SHIN, s, bK);
+      c = sh(0.33); add(El(c[0] - s * 0.014, c[1], c[2] - 0.024, 0.029, 0.09, 0.029, 0.02, FS), T_SHIN, s, bK);
+      add(Sp(A[0], A[1], A[2], 0.033, 0.02), T_SHIN, s, bK, bA, 0.5);
+    }
+    return L;
+  }
+  const BODY_T = [
+    { mass: 0.9, sh: 0.96, wa: 0.95, limb: 0.93, neck: 0.96 },
+    { mass: 1.0, sh: 1.0, wa: 1.0, limb: 1.0, neck: 1.0 },
+    { mass: 1.12, sh: 1.06, wa: 1.1, limb: 1.07, neck: 1.07 },
+    { mass: 0.95, sh: 0.98, wa: 1.12, limb: 0.97, neck: 1.0 },
+  ];
+  // LOD cell sizes (model metres for a 2 m player)
+  const LOD_BODY = [0.009, 0.016, 0.028], LOD_CLOTH = [0.0085, 0.015, 0.026], LOD_SMALL = [0.0045, 0.008, 0.014];
+
+  function bodySet(sk, type) {
+    const T = BODY_T[type], P = bodyPrims(sk, T), J = sk.J, ref = type === 3;
+    const all = (x, y, z) => ev(P, x, y, z);
+    const pick = fn => P.filter(fn);
+    // --- garment fields (offset surfaces of body subsets) ---
+    const torso = pick(q => q.tag === T_TORSO || q.tag === T_PELVIS), torsoD = (x, y, z) => ev(torso, x, y, z);
+    const looseJ = (y, z) => 0.008 + 0.012 * sstep(1.42, 1.22, y) * sstep(1.05, 1.17, y) + (z < 0 ? 0.004 : 0.0);
+    const jerseyF = (x, y, z) => torsoD(x, y, z) - looseJ(y, z);
+    const yNeckF = J.chest[1] + 0.235, yNeckB = J.chest[1] + 0.3, yHem = J.pel[1] - 0.06, yArm = J.chest[1] + 0.222;
+    const armOval = (x, y, z) => Math.min(Math.max((1 - Math.hypot((y - yArm) / 0.108, (z + 0.008) / 0.09)) * 0.1, y - yArm), Math.abs(x) - 0.128 - 0.25 * Math.max(0, yArm - y));
+    const neckCut = (x, y, z) => { const yN = mix(yNeckB + 0.03 * (x / 0.08) ** 2, yNeckF + 1.15 * Math.abs(x), sstep(-0.04, 0.03, z)); return Math.min(y - yN, 0.08 - Math.abs(x)); };
+    const jerseyCut = (x, y, z) => Math.max(yHem - y, armOval(x, y, z), neckCut(x, y, z));
+    const teeEdge = (x, y, z) => {
+      let c = (() => { const yN = mix(yNeckB + 0.02 * (x / 0.085) ** 2, J.chest[1] + 0.25 + 1.0 * Math.abs(x), sstep(-0.04, 0.03, z)); return Math.min(y - yN, 0.085 - Math.abs(x)); })();
+      for (const s of [1, -1]) { const S = s > 0 ? J.shL : J.shR, E = s > 0 ? J.elL : J.elR, ax = E[0] - S[0], ay = E[1] - S[1], az = E[2] - S[2], l = len3(ax, ay, az), px = x - S[0], py = y - S[1], pz = z - S[2], t = (px * ax + py * ay + pz * az) / l; if (len3(px - ax / l * t, py - ay / l * t, pz - az / l * t) < 0.1 && t > 0.05) c = Math.max(c, t - 0.15); }
+      return c;
+    };
+    const teeCut = (x, y, z) => Math.max(yHem - y, teeEdge(x, y, z));
+    const legX = y => J.hipL[0] + (J.hipL[1] - y) * (J.knL[0] - J.hipL[0]) / (J.hipL[1] - J.knL[1]);
+    const shortsSet = pick(q => q.tag === T_PELVIS || q.tag === T_THIGH || (q.tag === T_TORSO && q.b0 === B.abd));
+    const looseS = (x, y) => { const base = 0.02 + 0.028 * sstep(0.98, 0.62, y), inner = y < 0.97 ? sstep(0.0, -0.05, Math.abs(x) - legX(y)) : 0; return base * (1 - 0.5 * inner); };
+    const shortsF = (x, y, z) => ev(shortsSet, x, y, z) - looseS(x, y);
+    const yWaist = J.pel[1] + 0.06, yShortHem = J.knL[1] + 0.062;
+    const shortsCut = (x, y, z) => Math.max(y - yWaist, yShortHem - y);
+    const pantsSet = pick(q => q.tag === T_PELVIS || q.tag === T_THIGH || q.tag === T_SHIN || (q.tag === T_TORSO && q.b0 === B.abd));
+    const pantsF = (x, y, z) => ev(pantsSet, x, y, z) - (0.016 + 0.006 * sstep(0.9, 0.3, y));
+    const pantsCut = (x, y, z) => Math.max(y - yWaist, J.anL[1] + 0.035 - y);
+    const teeSet = pick(q => q.tag === T_TORSO || q.tag === T_PELVIS || q.tag === T_DELT || q.tag === T_UARM);
+    const teeF = (x, y, z) => ev(teeSet, x, y, z) - (0.01 + 0.012 * sstep(1.05, 1.2, y) * sstep(1.45, 1.25, y) + 0.002 * sstep(1.3, 1.45, y));
+    const coverJ = (x, y, z) => (ref ? teeF(x, y, z) < -0.006 && teeCut(x, y, z) < -0.03 : jerseyF(x, y, z) < -0.006 && jerseyCut(x, y, z) < -0.03);
+    const coverS = (x, y, z) => (ref ? pantsF(x, y, z) < -0.006 && pantsCut(x, y, z) < -0.03 : shortsF(x, y, z) < -0.006 && shortsCut(x, y, z) < -0.03);
+    const out = { body: [], top: [], bottom: [], socks: [], sleeve: [], legSleeve: [] };
+    for (let li = 0; li < 3; li++) {
+      const h = LOD_BODY[li], hc = LOD_CLOTH[li], hs = LOD_SMALL[li];
+      // --- skin ---
+      let g = polygonize(all, -0.62, 0.0, -0.2, 0.62, 1.84, 0.21, h);
+      refine(all, g.pos, h, 1);
+      g = dropTris(g.pos, g.tri, (a, b, c) => [a, b, c].every(v => { const x = g.pos[v * 3], y = g.pos[v * 3 + 1], z = g.pos[v * 3 + 2]; return coverJ(x, y, z) || coverS(x, y, z); }));
+      let nrm = normals(all, g.pos, h * 0.3), n = g.pos.length / 3;
+      let ao = occlusion(all, g.pos, nrm, 0.006, 0.09, 1.7), wt = weights(P, g.pos, 0.04);
+      out.body.push(meshOut(g.pos, g.tri, nrm, null, colors(n, v => [ao[v], 0, 0]), wt.bi, wt.bw));
+      // --- top: jersey (players) or striped tee (officials) ---
+      const topF = ref ? teeF : jerseyF, topCut = ref ? teeCut : jerseyCut;
+      g = polygonize(topF, -0.36, 0.86, -0.25, 0.36, 1.76, 0.26, hc); refine(topF, g.pos, hc, 2); g = clip(g.pos, g.tri, topCut);
+      nrm = normals(topF, g.pos, hc * 0.3); n = g.pos.length / 3;
+      ao = occlusion((x, y, z) => Math.min(all(x, y, z), topF(x, y, z)), g.pos, nrm, 0.008, 0.1, 1.5); wt = weights(P, g.pos, 0.06);
+      let uv = new Float32Array(n * 2);
+      const top0 = J.chest[1] + 0.35, span = top0 - (yHem - 0.02);
+      for (let v = 0; v < n; v++) { const x = g.pos[v * 3], y = g.pos[v * 3 + 1], z = g.pos[v * 3 + 2]; uv[v * 2] = (PI - Math.atan2(z, x)) / (2 * PI); uv[v * 2 + 1] = (top0 - y) / span; }
+      ({ pos: g.pos, tri: g.tri, uv, nrm, ao, wt } = fixSeam(g.pos, g.tri, uv, nrm, ao, wt));
+      n = g.pos.length / 3;
+      out.top.push(meshOut(g.pos, g.tri, nrm, uv, colors(n, v => {
+        const x = g.pos[v * 3], y = g.pos[v * 3 + 1], z = g.pos[v * 3 + 2];
+        const edge = ref ? teeEdge(x, y, z) : Math.max(armOval(x, y, z), neckCut(x, y, z));
+        const trim = sstep(-0.03, -0.014, edge), side = ref ? 0 : sstep(0.945, 0.975, Math.abs(Math.cos(Math.atan2(z, x)))) * sstep(J.chest[1] + 0.1, J.chest[1] + 0.03, y) * (1 - trim);
+        return [ao[v], trim, side];
+      }), wt.bi, wt.bw));
+      // --- bottom: shorts or official's trousers ---
+      const botF = ref ? pantsF : shortsF, botCut = ref ? pantsCut : shortsCut;
+      g = polygonize(botF, -0.34, ref ? 0.02 : 0.5, -0.25, 0.34, 1.16, 0.25, hc); refine(botF, g.pos, hc, 2); g = clip(g.pos, g.tri, botCut);
+      nrm = normals(botF, g.pos, hc * 0.3); n = g.pos.length / 3;
+      ao = occlusion((x, y, z) => Math.min(all(x, y, z), botF(x, y, z)), g.pos, nrm, 0.008, 0.1, 1.4); wt = weights(P, g.pos, 0.07);
+      out.bottom.push(meshOut(g.pos, g.tri, nrm, null, colors(n, v => {
+        const x = g.pos[v * 3], y = g.pos[v * 3 + 1], nx = nrm[v * 3];
+        const band = ref ? 0 : Math.max(sstep(yWaist - 0.045, yWaist - 0.038, y), sstep(yShortHem + 0.03, yShortHem + 0.023, y));
+        const stripe = ref ? 0 : sstep(0.9, 0.96, nx * Math.sign(x)) * sstep(J.pel[1] - 0.03, J.pel[1] - 0.06, y) * (1 - band);
+        return [ao[v], band, stripe];
+      }), wt.bi, wt.bw));
+      // --- socks (both legs) ---
+      const A = J.anL, sockSet = pick(q => q.tag === T_SHIN && q.side === 1), sockF = (x, y, z) => ev(sockSet, x, y, z) - 0.0035;
+      g = polygonize(sockF, A[0] - 0.1, A[1] - 0.08, -0.1, A[0] + 0.1, A[1] + 0.24, 0.1, hs); refine(sockF, g.pos, hs, 2);
+      g = clip(g.pos, g.tri, (x, y, z) => Math.max(y - (A[1] + 0.165), A[1] - 0.045 - y));
+      nrm = normals(sockF, g.pos, hs * 0.3); n = g.pos.length / 3; wt = weights(P, g.pos, 0.05);
+      let sm = meshOut(g.pos, g.tri, nrm, null, colors(n, v => { const y = g.pos[v * 3 + 1]; return [0.75 + 0.25 * sstep(A[1] + 0.02, A[1] + 0.09, y), sstep(A[1] + 0.118, A[1] + 0.124, y) * sstep(A[1] + 0.148, A[1] + 0.142, y), 0]; }), wt.bi, wt.bw);
+      out.socks.push(merge(sm, mirror(sm)));
+      // --- compression arm sleeve (left; mirrored at draw time via its own mesh) ---
+      const S = J.shL, E = J.elL, W = J.waL, ax = E[0] - S[0], ay = E[1] - S[1], az = E[2] - S[2], al = len3(ax, ay, az), fx = W[0] - E[0], fy = W[1] - E[1], fz = W[2] - E[2], fl = len3(fx, fy, fz);
+      const armSet = pick(q => (q.tag === T_UARM || q.tag === T_FARM) && q.side === 1), armF = (x, y, z) => ev(armSet, x, y, z) - 0.003;
+      g = polygonize(armF, 0.1, 0.9, -0.12, 0.62, 1.66, 0.16, hs); refine(armF, g.pos, hs, 2);
+      g = clip(g.pos, g.tri, (x, y, z) => Math.max(-(((x - S[0]) * ax + (y - S[1]) * ay + (z - S[2]) * az) / al - 0.085), ((x - W[0]) * fx + (y - W[1]) * fy + (z - W[2]) * fz) / fl + 0.012));
+      nrm = normals(armF, g.pos, hs * 0.3); n = g.pos.length / 3; wt = weights(P, g.pos, 0.05);
+      sm = meshOut(g.pos, g.tri, nrm, null, colors(n, () => [0.95, 0, 0]), wt.bi, wt.bw);
+      out.sleeve.push([sm, mirror(sm)]);
+      // --- leg sleeve (left) ---
+      const legSet = pick(q => (q.tag === T_THIGH || q.tag === T_SHIN) && q.side === 1), legF = (x, y, z) => ev(legSet, x, y, z) - 0.003;
+      g = polygonize(legF, -0.05, 0.0, -0.16, 0.3, 0.86, 0.16, hc); refine(legF, g.pos, hc, 2);
+      g = clip(g.pos, g.tri, (x, y, z) => Math.max(y - 0.76, A[1] + 0.06 - y));
+      nrm = normals(legF, g.pos, hc * 0.3); n = g.pos.length / 3; wt = weights(P, g.pos, 0.05);
+      sm = meshOut(g.pos, g.tri, nrm, null, colors(n, () => [0.95, 0, 0]), wt.bi, wt.bw);
+      out.legSleeve.push([sm, mirror(sm)]);
+    }
+    return out;
+  }
+  // duplicate vertices of triangles that wrap across the u = 0/1 seam
+  function fixSeam(pos, tri, uv, nrm, ao, wt) {
+    const P = Array.from(pos), U = Array.from(uv), N = Array.from(nrm), A = Array.from(ao), BI = Array.from(wt.bi), BW = Array.from(wt.bw), T = tri.slice(), dup = new Map();
+    for (let i = 0; i < T.length; i += 3) {
+      const a = U[T[i] * 2], b = U[T[i + 1] * 2], c = U[T[i + 2] * 2];
+      if (Math.max(a, b, c) - Math.min(a, b, c) < 0.5) continue;
+      for (let k = 0; k < 3; k++) {
+        const v = T[i + k]; if (U[v * 2] >= 0.5) continue;
+        let nv = dup.get(v);
+        if (nv === undefined) {
+          nv = P.length / 3; P.push(P[v * 3], P[v * 3 + 1], P[v * 3 + 2]); U.push(U[v * 2] + 1, U[v * 2 + 1]); N.push(N[v * 3], N[v * 3 + 1], N[v * 3 + 2]); A.push(A[v]);
+          for (let q = 0; q < 4; q++) { BI.push(BI[v * 4 + q]); BW.push(BW[v * 4 + q]); } dup.set(v, nv);
+        }
+        T[i + k] = nv;
+      }
+    }
+    return { pos: P, tri: T, uv: Float32Array.from(U), nrm: Float32Array.from(N), ao: Float32Array.from(A), wt: { bi: Uint8Array.from(BI), bw: Uint8Array.from(BW) } };
+  }
+
+  // =====================================================================
+  // HANDS, SHOES, EYES, WRISTBANDS (shared by everyone)
+  // =====================================================================
+  function handPrims() {
+    const L = [], tips = [];
+    L.push(El(0, 0.012, 0.002, 0.021, 0.04, 0.029, 0.012));
+    L.push(Bx(0.0, -0.055, 0.004, 0.0145, 0.048, 0.043, 0.012, 0.012));
+    L.push(El(-0.007, -0.05, 0.03, 0.013, 0.03, 0.018, 0.012));
+    L.push(El(-0.004, -0.062, -0.033, 0.011, 0.03, 0.012, 0.01));
+    const fz = [0.03, 0.0095, -0.0105, -0.0295], fl = [0.091, 0.101, 0.095, 0.076], fr = [0.0094, 0.0097, 0.0092, 0.0081], spread = [0.07, 0.0, -0.05, -0.12], curl = [[0.22, 0.38, 0.24], [0.26, 0.42, 0.26], [0.3, 0.45, 0.28], [0.34, 0.48, 0.3]];
+    for (let f = 0; f < 4; f++) {
+      let px = 0.001, py = -0.101, pz = fz[f], c = 0, r = fr[f];
+      L.push(Sp(px + 0.002, py + 0.002, pz, r * 1.12, 0.006));
+      const seg = [0.45, 0.3, 0.25];
+      for (let s = 0; s < 3; s++) {
+        c += curl[f][s]; const a = spread[f], len = fl[f] * seg[s];
+        const dx = -Math.sin(c), dy = -Math.cos(c) * Math.cos(a), dz = Math.cos(c) * Math.sin(a);
+        const qx = px + dx * len, qy = py + dy * len, qz = pz + dz * len, r2 = r * 0.9;
+        L.push(Cn(px, py, pz, qx, qy, qz, r, r2, 0.004));
+        if (s === 2) tips.push([qx, qy, qz, dx, dy, dz, r2]);
+        px = qx; py = qy; pz = qz; r = r2;
+      }
+    }
+    const th = [[-0.004, -0.028, 0.034], [-0.017, -0.061, 0.057], [-0.027, -0.086, 0.066], [-0.034, -0.105, 0.066]], tr = [0.0125, 0.0108, 0.0097, 0.0088];
+    for (let s = 0; s < 3; s++) L.push(Cn(th[s][0], th[s][1], th[s][2], th[s + 1][0], th[s + 1][1], th[s + 1][2], tr[s], tr[s + 1], s ? 0.004 : 0.01));
+    const t3 = th[3], t2 = th[2], tl = len3(t3[0] - t2[0], t3[1] - t2[1], t3[2] - t2[2]);
+    tips.push([t3[0], t3[1], t3[2], (t3[0] - t2[0]) / tl, (t3[1] - t2[1]) / tl, (t3[2] - t2[2]) / tl, tr[3]]);
+    return { L, tips };
+  }
+  function hands(sk) {
+    const { L, tips } = handPrims(), f = (x, y, z) => ev(L, x, y, z), res = [];
+    for (let li = 0; li < 3; li++) {
+      const h = [0.0026, 0.005, 0.009][li];
+      const g = polygonize(f, -0.065, -0.205, -0.06, 0.04, 0.06, 0.095, h); refine(f, g.pos, h, 2);
+      const nrm = normals(f, g.pos, h * 0.3), n = g.pos.length / 3, ao = occlusion(f, g.pos, nrm, 0.003, 0.03, 1.4);
+      const col = colors(n, v => {
+        const x = g.pos[v * 3], y = g.pos[v * 3 + 1], z = g.pos[v * 3 + 2], nx = nrm[v * 3];
+        let nail = 0;
+        for (const t of tips) { const dx = x - t[0], dy = y - t[1], dz = z - t[2], al = dx * t[3] + dy * t[4] + dz * t[5]; if (al < -0.014 || al > 0.004) continue; const dors = nx * (t === tips[4] ? 0.4 : 1) + (t === tips[4] ? nrm[v * 3 + 2] * 0.7 : 0); nail = Math.max(nail, sstep(0.35, 0.6, dors) * sstep(-0.014, -0.008, al)); }
+        const palm = sstep(-0.15, -0.5, nx) * sstep(0.02, -0.02, y);
+        return [ao[v], palm * (1 - nail), nail];
+      });
+      const wt = rigidWeights(n, B.waL, B.elL, (x, y) => sstep(0.004, 0.04, y), g.pos);
+      const m = xform(meshOut(g.pos, g.tri, nrm, null, col, wt.bi, wt.bw), sk.M.waL);
+      res.push(merge(m, mirror(m)));
+    }
+    return res;
+  }
+  function shoes(sk) {
+    const L = [], f = (x, y, z) => ev(L, x, y, z);
+    L.push(Bx(0, -0.06, 0.078, 0.054, 0.0125, 0.156, 0.011, 0));
+    L.push(El(0, -0.04, 0.122, 0.049, 0.026, 0.104, 0.016));
+    L.push(El(0, -0.032, 0.04, 0.051, 0.04, 0.085, 0.018));
+    L.push(El(0, -0.028, -0.034, 0.047, 0.044, 0.046, 0.016));
+    L.push(Cn(0, -0.03, -0.022, 0, 0.052, -0.028, 0.05, 0.046, 0.016));
+    L.push(El(0, 0.032, 0.022, 0.027, 0.034, 0.016, 0.012, rotM(-0.25, 0, 0)));
+    L.push(sub(Cn(0, 0.012, -0.024, 0, 0.12, -0.03, 0.036, 0.038, 0.004)));
+    const res = [];
+    for (let li = 0; li < 3; li++) {
+      const h = [0.0035, 0.007, 0.013][li];
+      const g = polygonize(f, -0.075, -0.09, -0.1, 0.075, 0.075, 0.255, h); refine(f, g.pos, h, 2);
+      const nrm = normals(f, g.pos, h * 0.3), n = g.pos.length / 3, ao = occlusion(f, g.pos, nrm, 0.004, 0.05, 1.3);
+      const col = colors(n, v => {
+        const x = g.pos[v * 3], y = g.pos[v * 3 + 1], z = g.pos[v * 3 + 2], ax = Math.abs(x);
+        const sole = sstep(-0.043, -0.05, y);
+        const panel = sstep(0.034, 0.044, ax) * sstep(0.006, 0.002, Math.abs(y + 0.022 - (z - 0.05) * 0.18)) * sstep(-0.04, -0.01, z) * sstep(0.17, 0.13, z);
+        const heel = sstep(-0.062, -0.075, z) * sstep(-0.045, -0.03, y), collar = sstep(0.036, 0.046, y);
+        return [ao[v] * (y > 0.02 && ax < 0.028 && z > -0.03 ? 0.6 : 1), sole, Math.max(panel, heel, collar) * (1 - sole)];
+      });
+      const m = xform(meshOut(g.pos, g.tri, nrm, null, col, ...Object.values(rigidWeights(n, B.anL, B.anL))), sk.M.anL);
+      res.push(merge(m, mirror(m)));
+    }
+    return res;
+  }
+  function wristbands(sk) {
+    const f = (x, y, z) => { const r = Math.hypot(x / 0.86, z) - 0.034, a = Math.abs(y - 0.03) - 0.022; return Math.min(Math.max(Math.abs(r) - 0.0055, a), 0) + len3(Math.max(Math.abs(r) - 0.0055, 0), Math.max(a, 0), 0) - 0.002; };
+    const res = [];
+    for (let li = 0; li < 2; li++) {
+      const h = [0.0028, 0.006][li], g = polygonize(f, -0.05, -0.01, -0.06, 0.05, 0.07, 0.06, h); refine(f, g.pos, h, 2);
+      const nrm = normals(f, g.pos, h * 0.3), n = g.pos.length / 3;
+      const m = xform(meshOut(g.pos, g.tri, nrm, null, colors(n, v => [0.85 + 0.15 * Math.abs(nrm[v * 3 + 1]) * 0, sstep(0.012, 0.016, Math.abs(g.pos[v * 3 + 1] - 0.03)), 0]), ...Object.values(rigidWeights(n, B.elL, B.elL))), sk.M.waL);
+      res.push([m, mirror(m)]);
+    }
+    return res;
+  }
+  function eyes() {
+    const R = 0.0122, seg = 28, rings = 22, pos = [], nrm = [], tri = [], cols = [];
+    for (let j = 0; j <= rings; j++) {
+      const th = j / rings * PI, st = Math.sin(th), ct = Math.cos(th);
+      for (let i = 0; i <= seg; i++) {
+        const ph = i / seg * 2 * PI; let x = st * Math.cos(ph), y = st * Math.sin(ph), z = ct;
+        const ang = th; // angle from +Z (front)
+        let r = R; if (ang < 0.62) r += 0.0014 * Math.cos(ang / 0.62 * PI * 0.5) ** 2;
+        pos.push(x * r, y * r, z * r); nrm.push(x, y, z);
+        const iris = sstep(0.53, 0.47, ang), pupil = sstep(0.215, 0.18, ang), limb = sstep(0.44, 0.52, ang) * sstep(0.6, 0.53, ang);
+        const lid = 0.4 + 0.6 * sstep(0.9, -0.3, y) * sstep(-1.0, -0.5, y);
+        cols.push(lid * (1 - limb * 0.45), iris, pupil);
+      }
+    }
+    for (let j = 0; j < rings; j++) for (let i = 0; i < seg; i++) { const a = j * (seg + 1) + i, b = a + 1, c = a + seg + 1, d = c + 1; tri.push(a, c, b, b, c, d); }
+    const n = pos.length / 3, col = colors(n, v => [cols[v * 3], cols[v * 3 + 1], cols[v * 3 + 2]]);
+    const L = meshOut(pos, tri, nrm, null, col, ...Object.values(rigidWeights(n, B.eyeL, B.eyeL))), Rm = meshOut(pos, tri, nrm, null, col.slice(), ...Object.values(rigidWeights(n, B.eyeR, B.eyeR)));
+    return merge(L, Rm);
+  }
+
+  // =====================================================================
+  // HEADS: unique face per player (head-local space, then moved to bind)
+  // =====================================================================
+  const HAIR_TAG = 50;
+  function face(fc) {
+    const v = k => (fc[k] || 0);
+    const hw = 1 + 0.045 * v('hw'), hl = 1 + 0.035 * v('hl'), hh = 1 + 0.03 * v('hh'), jw = 1 + 0.08 * v('jw');
+    const ex = 0.0322 * (1 + 0.045 * v('ed')), ey = 0.1185 + 0.0025 * v('ey'), ez = 0.0598, R = 0.0122, lid = 0.0021;
+    const nw = 1 + 0.15 * v('nw'), tipY = 0.0748 - 0.004 * v('nl'), tipZ = 0.1068 + 0.004 * v('np');
+    const mw = 1 + 0.08 * v('mw'), lu = 1 + 0.25 * v('lu'), ll = 1 + 0.25 * v('ll'), mY = 0.041, nk = fc.nk || (fc.btype !== undefined && BODY_T[fc.btype] ? BODY_T[fc.btype].neck : 1);
+    const thU = 0.6 - 0.05 * v('lh'), thL = 0.42, tilt = 0.06 + 0.06 * v('et'), zc = 0.0026;
+    return { hw, hl, hh, jw, ex, ey, ez, R, lid, nw, tipY, tipZ, mw, lu, ll, mY, nk, thU, thL, tilt, zc, v };
+  }
+  function headPrims(fc, F) {
+    const L = [], v = F.v, add = (q, tag) => { q.b0 = B.head; if (tag) q.tag = tag; L.push(q); return q; };
+    const { hw, hl, hh, jw, ex, ey, ez, R, lid, nw, tipY, tipZ, mw, lu, ll, mY, nk, thU, thL, tilt, zc } = F;
+    // cranium: parietal mass, frontal bone, occiput
+    add(El(0, 0.147, -0.026, 0.0735 * hw, 0.093 * hh, 0.093 * hl, 0));
+    add(El(0, 0.156, 0.02, 0.0645 * hw, 0.076 * hh, 0.064, 0.035));
+    add(El(0, 0.112, -0.074 * hl, 0.056 * hw, 0.052, 0.046, 0.03));
+    // mid-face block, cheekbones + zygomatic arches, malar pads
+    add(El(0, 0.1, 0.03, 0.057 * hw, 0.045, 0.056, 0.03));
+    add(El(0, 0.062, 0.034, 0.047 * hw, 0.042, 0.054, 0.036));
+    for (const s of [1, -1]) add(El(s * 0.051 * hw, 0.101, 0.044, 0.0165, 0.0112 * (1 + 0.15 * v('ck')), 0.025, 0.014, rotM(0, s * 0.55, 0)));
+    for (const s of [1, -1]) add(Cn(s * 0.056 * hw, 0.1, 0.026, s * 0.066 * hw, 0.098, -0.004, 0.0058, 0.005, 0.014));
+    for (const s of [1, -1]) add(El(s * 0.035, 0.092, 0.054, 0.019 * (1 + 0.15 * v('cf')), 0.016, 0.0165, 0.024));
+    // mandible (body + ramus), chin, floor of the mouth
+    const gx = 0.0415 * jw * hw, gy = 0.034, gz = -0.008;
+    for (const s of [1, -1]) {
+      add(Cn(s * gx, gy, gz, s * 0.017, 0.011, 0.064, 0.0115, 0.0115, 0.014));
+      add(Cn(s * gx, gy, gz, s * 0.051 * hw, 0.088, -0.012, 0.011, 0.0095, 0.014));
+    }
+    add(El(0, 0.0125 - 0.004 * v('ch'), 0.0705 + 0.005 * v('cp'), 0.0195 * (1 + 0.12 * v('cw')), 0.0165, 0.0158, 0.016));
+    add(El(0, 0.021, 0.028, 0.034 * jw, 0.012, 0.04, 0.014));
+    add(El(0, 0.052, 0.074, 0.03 * mw, 0.024, 0.026, 0.018));
+    // neck stub (matches the body's neck), Adam's apple, sternocleidomastoids
+    add(Cn(0, -0.112, -0.02, 0, -0.07, -0.021, 0.042, 0.049 * nk, 0.006));
+    add(Cn(0, -0.07, -0.021, 0, 0.045, -0.03, 0.049 * nk, 0.051 * nk, 0.012));
+    for (const s of [1, -1]) add(Cn(s * 0.049, 0.074, -0.034, s * 0.036, 0.0, -0.006, 0.0108, 0.0104, 0.018));
+    // brow ridge + glabella
+    for (const s of [1, -1]) add(Cn(s * 0.0095, 0.1372, 0.0838, s * 0.05 * hw, 0.1405, 0.0645, 0.0094 * (1 + 0.22 * v('br')), 0.0066, 0.011));
+    add(El(0, 0.1315, 0.0835, 0.0115, 0.0115, 0.0075, 0.01));
+    // eye sockets, lids (bulge over the eyeball), almond opening
+    for (const s of [1, -1]) add(sub(El(s * ex, ey + 0.003, ez + 0.026, 0.0175, 0.0125, 0.014, 0.008)));
+    for (const s of [1, -1]) add(Sp(s * ex, ey, ez, R + lid, 0.0045));
+    for (const s of [1, -1]) add(sub(EyeOpen(s * ex, ey, ez, R + lid + 0.004, s, zc, thU, thL, tilt, 0.0005)));
+    // nose: bridge, dorsum, tip, alae, nostrils
+    add(Cn(0, 0.1225, 0.0848 + 0.002 * v('nb'), 0, tipY + 0.008, tipZ - 0.0065, 0.0056 * (1 + 0.1 * v('nb')), 0.0074, 0.007));
+    add(El(0, 0.097, 0.088, 0.0105 * nw, 0.022, 0.011, 0.008));
+    add(Sp(0, tipY, tipZ, 0.0108 * (1 + 0.1 * v('nt')), 0.006));
+    for (const s of [1, -1]) add(El(s * 0.0122 * nw, tipY - 0.0048, tipZ - 0.0148, 0.0068 * nw, 0.0072, 0.0092, 0.006, rotM(0, s * 0.35, 0)));
+    add(El(0, tipY - 0.009, tipZ - 0.006, 0.0042, 0.0042, 0.0072, 0.004));
+    for (const s of [1, -1]) add(sub(El(s * 0.0083 * nw, tipY - 0.0106, tipZ - 0.0072, 0.0043 * nw, 0.0026, 0.0058, 0.0022, rotM(-0.32, s * 0.25, 0))));
+    // lips: upper (cupid's bow), lower, mouth slit, corners, philtrum, labiomental fold
+    add(El(0, mY + 0.0058 * lu, 0.0918, 0.0232 * mw, 0.0064 * lu, 0.0094, 0.0055), 20);
+    for (const s of [1, -1]) add(El(s * 0.0056, mY + 0.0092 * lu, 0.0936, 0.006, 0.0042 * lu, 0.0058, 0.004), 20);
+    add(El(0, mY - 0.0066 * ll, 0.0906, 0.0206 * mw, 0.0072 * ll, 0.0102, 0.0055), 20);
+    add(sub(El(0, mY, 0.097, 0.0238 * mw, 0.00125, 0.016, 0.0015)), 21);
+    for (const s of [1, -1]) add(sub(Sp(s * 0.0238 * mw, mY, 0.0872, 0.0025, 0.0028)));
+    add(sub(El(0, mY + 0.0158, 0.0925, 0.0033, 0.0068, 0.0022, 0.0024)));
+    add(sub(El(0, mY - 0.0186, 0.0905, 0.016, 0.0028, 0.006, 0.0048)));
+    // ears: pinna, concha bowl, lobe, tragus, antihelix
+    const eS = 1 + 0.08 * v('ea'), eo = 0.22 + 0.1 * v('eo');
+    for (const s of [1, -1]) {
+      const ER = rotM(0.18, s * eo, -s * 0.05);
+      add(El(s * 0.0745 * hw, 0.106, -0.014, 0.0052, 0.0305 * eS, 0.0195 * eS, 0.005, ER));
+      add(sub(El(s * 0.0786 * hw, 0.103, -0.011, 0.0042, 0.0195 * eS, 0.0115 * eS, 0.0025, ER)), 22);
+      add(Sp(s * 0.0735 * hw, 0.0815, -0.009, 0.0068 * eS, 0.004));
+      add(Sp(s * 0.0715 * hw, 0.1005, 0.0035, 0.0042, 0.004));
+      add(El(s * 0.069 * hw, 0.106, -0.012, 0.006, 0.022, 0.012, 0.008));
+    }
+    return L;
+  }
+  // hairline height around the head (phi: 0 = forehead .. PI = nape)
+  const HL_PTS = [[0, 0.196], [0.42, 0.203], [0.8, 0.172], [1.15, 0.152], [1.3, 0.106], [1.4, 0.143], [1.85, 0.146], [2.15, 0.11], [2.6, 0.075], [PI, 0.056]];
+  function hairlineY(x, z, rec) {
+    const phi = Math.abs(Math.atan2(x, z + 0.012));
+    let k = 1; while (k < HL_PTS.length - 1 && HL_PTS[k][0] < phi) k++;
+    const a = HL_PTS[k - 1], b = HL_PTS[k], t = clamp((phi - a[0]) / (b[0] - a[0]), 0, 1), e = (1 - Math.cos(t * PI)) / 2;
+    return mix(a[1], b[1], e) + rec * 0.014 * sstep(0.9, 0.2, phi);
+  }
+  function hairStyle(fc, F) {
+    const st = fc.hair || 'crop', rec = fc.hr || 0, bst = fc.beard || 'none', mY = F.mY, P = [];
+    const earBox = (ax, y, z) => sstep(0.065, 0.071, ax) * sstep(0.146, 0.138, y) * sstep(0.066, 0.075, y) * sstep(0.017, 0.009, z) * sstep(-0.052, -0.042, z);
+    const region = (x, y, z) => sstep(-0.003, 0.004, y - hairlineY(x, z, rec)) * (1 - earBox(Math.abs(x), y, z));
+    const top = y => sstep(0.15, 0.21, y);
+    const thick = {
+      bald: () => 0, buzz: () => 0.0013, crop: (x, y) => 0.0022 + 0.003 * top(y), fade: (x, y) => 0.0048 * sstep(0.138, 0.196, y), waves: () => 0.003,
+      braids: (x, y) => { const r = Math.abs(Math.cos(Math.atan2(x, y - 0.1) * 9)); return 0.0012 + 0.0034 * Math.sqrt(r); },
+      hightop: () => 0.0028, afro: () => 0.004, locs: () => 0.003, twists: () => 0.0028, bun: () => 0.0032,
+    }[st] || (() => 0.003);
+    const dens = {
+      bald: () => 0.1, buzz: () => 0.72, crop: () => 0.95, fade: (x, y) => sstep(0.112, 0.188, y), waves: (x, y, z) => 0.82 + 0.18 * Math.sin(len3(x, y - 0.24, z + 0.01) * 820),
+      braids: (x, y) => 0.38 + 0.62 * Math.sqrt(Math.abs(Math.cos(Math.atan2(x, y - 0.1) * 9))),
+    }[st] || (() => 1);
+    // volumetric styles
+    const hw = F.hw, hl = F.hl, R = rng(fc.seed || 7);
+    const above = (x, y, z) => (hairlineY(x, z, rec) - y) * 0.8;
+    if (st === 'afro') { const q = Fn(0, 0.165, -0.018, 0.115, 0.012, (x, y, z) => Math.max(pd(El(0, 0.165, -0.018, 0.094 * hw, 0.1, 0.108 * hl, 0), x, y, z), above(x, y, z) + 0.006)); q.na = 0.0016; q.nf = 95; q.ns = 3.1; q.tag = HAIR_TAG; P.push(q); }
+    if (st === 'hightop') { const box = Bx(0, 0.226, -0.008, 0.068 * hw, 0.048, 0.088 * hl, 0.022, 0); const q = Fn(0, 0.226, -0.008, 0.12, 0.014, (x, y, z) => Math.max(pd(box, x, y, z), 0.17 - y)); q.na = 0.0012; q.nf = 260; q.tag = HAIR_TAG; P.push(q); }
+    if (st === 'bun') { const q = Sp(0, 0.205, -0.088, 0.03, 0.012); q.na = 0.0015; q.nf = 300; q.tag = HAIR_TAG; P.push(q); }
+    if (st === 'locs' || st === 'twists') {
+      const n = st === 'locs' ? 70 : 60;
+      for (let i = 0; i < n; i++) {
+        const u = R(), w = R(), phi = (u * 2 - 1) * PI, ytop = 0.235 - 0.09 * Math.pow(w, 0.8);
+        const ex0 = Math.sin(phi), ez0 = Math.cos(phi), yr = clamp((ytop - 0.14) / 0.097, -1, 1), rr = Math.sqrt(1 - yr * yr);
+        let sx = ex0 * 0.074 * hw * rr, sz = -0.014 + ez0 * 0.099 * hl * rr, sy = ytop;
+        if (sy < hairlineY(sx, sz, rec) + 0.008) continue;
+        let dx, dy, dz, len;
+        if (st === 'locs') { dx = ex0 * 0.35; dz = ez0 * 0.35 - 0.2; dy = -1; len = 0.06 + 0.07 * R() * (ez0 < 0.3 ? 1 : 0.4); if (ez0 > 0.5) { len *= 0.5; dy = -0.6; } }
+        else { dx = sx * 8; dy = 0.6 + (sy - 0.16) * 6; dz = (sz + 0.014) * 8; len = 0.024 + 0.014 * R(); }
+        const dl = len3(dx, dy, dz); dx /= dl; dy /= dl; dz /= dl;
+        const q = Cn(sx * 0.95, sy - 0.004, sz * 0.95, sx + dx * len, sy + dy * len, sz + dz * len, st === 'locs' ? 0.0068 : 0.0062, st === 'locs' ? 0.0056 : 0.0042, 0.004);
+        q.na = 0.0007; q.nf = 420; q.ns = i * 1.7; q.tag = HAIR_TAG; P.push(q);
+      }
+    }
+    // beard regions
+    const lipsAt = (x, y, z) => sstep(0.0026, 0.0, Math.min(pd(El(0, mY + 0.0058 * F.lu, 0.0935, 0.0232 * F.mw, 0.0066 * F.lu, 0.0098, 0), x, y, z), pd(El(0, mY - 0.0068 * F.ll, 0.0918, 0.0208 * F.mw, 0.0074 * F.ll, 0.0105, 0), x, y, z)));
+    const jaw = (x, y, z, low) => { const ax = Math.abs(x), ct = mix(0.104, 0.063, sstep(0.0, 0.075, z)) - (ax < 0.022 ? 0.002 : 0), lw = mix(0.04, low, sstep(-0.024, 0.045, z)); return sstep(ct + 0.008, ct - 0.01, y) * sstep(lw - 0.01, lw + 0.008, y) * sstep(-0.036, -0.012, z) * (y < 0.045 || ax > 0.012 ? 1 : 0.0); };
+    const must = (x, y, z) => sstep(0.031, 0.025, Math.abs(x)) * sstep(mY + 0.004, mY + 0.008, y) * sstep(mY + 0.024, mY + 0.019, y) * sstep(0.074, 0.08, z);
+    const chin = (x, y, z) => sstep(0.028, 0.02, Math.abs(x)) * sstep(mY - 0.004, mY - 0.009, y) * sstep(-0.012, 0.0, y) * sstep(0.04, 0.055, z);
+    const beardM = {
+      none: () => 0, stubble: (x, y, z) => Math.max(jaw(x, y, z, -0.004), must(x, y, z)), mustache: must,
+      goatee: (x, y, z) => Math.max(must(x, y, z), chin(x, y, z)), beard: (x, y, z) => Math.max(jaw(x, y, z, -0.006), must(x, y, z)), full: (x, y, z) => Math.max(jaw(x, y, z, -0.016), must(x, y, z)),
+    }[bst] || (() => 0);
+    const beardT = { none: 0, stubble: 0, mustache: 0.0022, goatee: 0.003, beard: 0.0036, full: 0.0058 }[bst] || 0;
+    const beardD = bst === 'stubble' ? 0.42 : bst === 'none' ? 0 : 0.96;
+    const disp = (x, y, z) => {
+      let t = 0;
+      if (y > 0.045) { const r = region(x, y, z); if (r > 0) t += r * (thick(x, y, z) + (st === 'bald' ? 0 : 0.00018 * (noise(x * 500, y * 500, z * 500) * 2 - 1))); }
+      if (beardT > 0 && y < 0.11 && z > -0.04) { const m = beardM(x, y, z) * (1 - lipsAt(x, y, z)); if (m > 0) t += m * beardT * (1 + 0.14 * (noise(x * 300, y * 300, z * 300) * 2 - 1)); }
+      return t;
+    };
+    const scalp = (x, y, z) => region(x, y, z) * dens(x, y, z);
+    const beard = (x, y, z) => beardD > 0 && y < 0.11 ? beardM(x, y, z) * (1 - lipsAt(x, y, z)) * beardD : 0;
+    const scalpStip = { bald: 1, buzz: 0.85, fade: 0.55, crop: 0.3, waves: 0.3, braids: 0.15 }[st] || 0.08;
+    const beardStip = bst === 'stubble' ? 1 : bst === 'mustache' || bst === 'goatee' ? 0.4 : 0.25;
+    return { P, disp, scalp, beard, scalpStip, beardStip, lipsAt };
+  }
+  function head(fc, sk, band) {
+    const F = face(fc), L = headPrims(fc, F), H = hairStyle(fc, F);
+    const all = L.concat(H.P);
+    const f = (x, y, z) => { let d = ev(all, x, y, z); if (d < 0.025) d -= H.disp(x, y, z); return d; };
+    const eyeSD = (x, y, z) => Math.min(len3(x - F.ex, y - F.ey, z - F.ez), len3(x + F.ex, y - F.ey, z - F.ez)) - F.R;
+    const fao = (x, y, z) => Math.min(f(x, y, z), eyeSD(x, y, z));
+    const hairP = H.P, lips = L.filter(q => q.tag === 20), slit = L.find(q => q.tag === 21), conchas = L.filter(q => q.tag === 22);
+    const nostr = L.filter(q => q.o && q.t === 1 && q.cy < F.tipY), tip = L.find(q => q.t === 0 && q.cy === F.tipY);
+    const yb = z => 0.163 + 0.011 * sstep(0.06, -0.1, z);
+    const res = { head: [], band: [], eyes: [F.ex, F.ey, F.ez, F.R],
+      fx: { lid: [Math.cos(F.thU), Math.sin(F.thU), Math.cos(F.thL), Math.sin(F.thL)], tilt: F.tilt, zc: F.zc, by: 0.002 * F.v('by'), bt: 0.0011 * F.v('bt') } };
+    const box = [-0.135, -0.13, -0.165, 0.135, 0.31, 0.145];
+    for (let li = 0; li < 3; li++) {
+      const h = [0.0028, 0.0055, 0.0105][li];
+      const g = polygonize(f, box[0], box[1], box[2], box[3], box[4], box[5], h); refine(f, g.pos, h, li ? 1 : 2);
+      const nrm = normals(f, g.pos, h * 0.3), n = g.pos.length / 3, ao = occlusion(fao, g.pos, nrm, 0.002, 0.024, 1.25);
+      const col = new Uint8Array(n * 4), uv = new Float32Array(n * 2);
+      for (let v = 0; v < n; v++) {
+        const x = g.pos[v * 3], y = g.pos[v * 3 + 1], z = g.pos[v * 3 + 2];
+        let dark = 1;
+        for (const q of nostr) { const d = pd(q, x, y, z); if (d < 0.0012) dark = Math.min(dark, 0.3 + 0.7 * sstep(-0.0015, 0.0012, d)); }
+        if (slit) { const d = pd(slit, x, y, z); if (d < 0.002) dark = Math.min(dark, 0.4 + 0.6 * sstep(0.0, 0.002, d)); }
+        for (const q of conchas) { const d = pd(q, x, y, z); if (d < 0.002) dark = Math.min(dark, 0.82); }
+        let lm = 0; for (const q of lips) lm = Math.max(lm, sstep(0.0019, -0.0004, pd(q, x, y, z)));
+        const sc = H.scalp(x, y, z), bd = H.beard(x, y, z);
+        let hm = Math.max(sc, bd);
+        for (const q of hairP) { const d = pd(q, x, y, z); if (d < 0.004) hm = Math.max(hm, sstep(0.004, 0.0015, d)); }
+        const stip = hm > 0.001 ? (bd > sc ? H.beardStip : H.scalpStip) : 0;
+        const gloss = lm * 0.65 + (tip ? sstep(0.006, 0.0, pd(tip, x, y, z)) * 0.3 : 0) + sstep(0.15, 0.17, y) * sstep(0.055, 0.07, z) * 0.12 * (1 - hm);
+        col[v * 4] = clamp(ao[v] * dark, 0, 1) * 255; col[v * 4 + 1] = clamp(lm * (1 - hm * 0.8), 0, 1) * 255; col[v * 4 + 2] = clamp(hm, 0, 1) * 255; col[v * 4 + 3] = 255;
+        uv[v * 2] = stip; uv[v * 2 + 1] = gloss;
+      }
+      for (let i = 0; i < g.pos.length; i += 3) { g.pos[i] += sk.J.head[0]; g.pos[i + 1] += sk.J.head[1]; g.pos[i + 2] += sk.J.head[2]; }
+      res.head.push(meshOut(g.pos, g.tri, nrm, uv, col, ...Object.values(rigidWeights(n, B.head, B.head))));
+      if (band && li < 2) {
+        const fb = (x, y, z) => { const a = Math.abs(y - yb(z)) - 0.0165; if (a > 0.02) return a; return Math.max(Math.abs(f(x, y, z) - 0.0034) - 0.0034, a); };
+        const hb = [0.003, 0.006][li], gb = polygonize(fb, -0.13, 0.12, -0.14, 0.13, 0.215, 0.13, hb); refine(fb, gb.pos, hb, 2);
+        const nb = normals(fb, gb.pos, hb * 0.3), cnt = gb.pos.length / 3;
+        for (let i = 0; i < gb.pos.length; i += 3) { gb.pos[i] += sk.J.head[0]; gb.pos[i + 1] += sk.J.head[1]; gb.pos[i + 2] += sk.J.head[2]; }
+        res.band.push(meshOut(gb.pos, gb.tri, nb, null, colors(cnt, () => [0.9, 0, 0]), ...Object.values(rigidWeights(cnt, B.head, B.head))));
+      }
+    }
+    return res;
+  }
+
+  // ---------- job entry ----------
+  function transfers(o, list = []) {
+    if (!o || typeof o !== 'object') return list;
+    if (ArrayBuffer.isView(o)) { if (!list.includes(o.buffer)) list.push(o.buffer); return list; }
+    for (const k in o) transfers(o[k], list);
+    return list;
+  }
+  function run(job) {
+    if (job.kind === 'shared') return { hands: hands(job.sk), shoes: shoes(job.sk), eyes: eyes(), wrist: wristbands(job.sk), head0: head({ hair: 'crop', beard: 'none' }, job.sk, false) };
+    if (job.kind === 'body') return bodySet(job.sk, job.type);
+    if (job.kind === 'head') return head(job.face, job.sk, job.band);
+    return null;
+  }
+  return { run, transfers };
+}
 // ===== 06_player.js =====
 // ---------------------------------------------------------------------------
 // Players: articulated model, procedural animation, locomotion, collisions
@@ -1627,45 +2717,15 @@ const BASE_POSE = new Float32Array(NJ);
   b[J.LHP] = -0.04; b[J.LHR] = 0.04; b[J.LK] = 0.1; b[J.LA] = -0.06; b[J.RHP] = -0.04; b[J.RHR] = -0.04; b[J.RK] = 0.1; b[J.RA] = -0.06; })();
 
 function buildPlayerMeshes() {
-  if (M.torso) return;
-  M.torso = makeMesh(geoLathe([[0, 0.355], [0.12, 0.35], [0.19, 0.325], [0.222, 0.27], [0.228, 0.16], [0.214, 0.02], [0.192, -0.14], [0.182, -0.31]], 20, 1, 0.64));
-  M.shorts = makeMesh(geoLathe([[0, 0.25], [0.17, 0.25], [0.19, 0.2], [0.2, 0.06], [0.205, -0.08], [0.17, -0.16], [0, -0.17]], 18, 1, 0.72));
-  M.thigh = makeMesh(geoCapsule(0.112, 0.1, 0.36, 12));
-  M.knee = makeMesh(geoCyl(0.066, 0.072, -0.5, -0.3, 10, false));
-  M.shin = makeMesh(geoCapsule(0.064, 0.046, 0.44, 10));
-  M.sock = makeMesh(geoCyl(0.05, 0.057, -0.47, -0.3, 10, false));
-  M.legSleeve = makeMesh(geoCyl(0.052, 0.07, -0.42, 0.02, 10, false));
-  M.uarm = makeMesh(geoCapsule(0.06, 0.048, 0.34, 10));
-  M.sleeve = makeMesh(geoCapsule(0.066, 0.054, 0.3, 10));
-  M.farm = makeMesh(geoCapsule(0.047, 0.036, 0.29, 10));
-  const hand = new Geo(); geoLathe([[0, 0.085], [0.03, 0.07], [0.045, 0.02], [0.044, -0.03], [0.03, -0.075], [0, -0.09]], 10, 1, 0.62, null, hand);
-  M.hand = makeMesh(new Geo().merge(hand, m4.trs(_m[0], 0, -0.075, 0.01, 0, 0, 0)));
-  M.neck = makeMesh(geoCyl(0.062, 0.058, -0.03, 0.14, 10, false));
-  const head = new Geo(); geoLathe([[0, 0.232], [0.06, 0.222], [0.094, 0.19], [0.104, 0.13], [0.1, 0.07], [0.086, 0.025], [0.05, -0.005], [0, -0.01]], 16, 1, 1.07, null, head);
-  geoBox(0.026, 0.045, 0.035, null, head, 0, 0.098, 0.112);
-  for (const sx of [-1, 1]) head.merge(geoSphere(0.026, 6, 4), m4.trs(_m[0], sx * 0.102, 0.11, -0.005, 0, 0, 0, 1));
-  M.head = makeMesh(head);
-  const tilt = (g, a = -0.38) => { const m = _m[1]; m4.trs(m, 0, 0.11, 0, a, 0, 0); m4.translateLocal(m, 0, -0.11, 0); return new Geo().merge(g, m); };
-  const cap = r => { const pr = []; for (let k = 0; k <= 6; k++) { const ph = PI / 2 - k / 6 * (PI / 2 + 0.12); pr.push([r * Math.cos(ph), 0.115 + r * 1.07 * Math.sin(ph)]); } pr[0][0] = 0; return geoLathe(pr, 14, 1, 1.08); };
-  M.hair = [null, makeMesh(tilt(cap(0.112))), makeMesh(tilt(cap(0.121)))];
-  const afro = geoLathe([[0, 0.31], [0.09, 0.3], [0.14, 0.25], [0.158, 0.17], [0.15, 0.09], [0.12, 0.04], [0, 0.03]], 14, 1, 0.86);
-  M.hair.push(makeMesh(new Geo().merge(afro, m4.trs(_m[0], 0, 0, -0.04, 0, 0, 0))));
-  M.hair.push(makeMesh(tilt(geoLathe([[0, 0.33], [0.1, 0.33], [0.116, 0.3], [0.12, 0.2], [0.118, 0.12], [0.112, 0.08]], 14, 1, 1.08))));
-  const br = tilt(cap(0.118)); geoBox(0.17, 0.13, 0.05, null, br, 0, 0.07, -0.1); M.hair.push(makeMesh(br));
-  M.beard = makeMesh(geoBox(0.16, 0.065, 0.1, null, new Geo(), 0, 0.035, 0.05));
-  M.band = makeMesh(new Geo().merge(geoTorus(0.112, 0.016, 20, 6), m4.trs(_m[0], 0, 0.17, 0, 0.18, 0, 0)));
+  if (M.plane) return;
   M.plane = makeMesh(geoPlane(1, 1));
   M.ball = makeMesh(geoSphere(COURT.BALL_R, 28, 18));
-  M.shoes = {};
 }
-function shoeMesh(col) {
-  if (M.shoes[col]) return M.shoes[col];
-  const g = new Geo(), c = hexLin(col), w = [0.9, 0.9, 0.9, 1];
-  geoBox(0.112, 0.09, 0.285, [c[0], c[1], c[2], 1], g, 0, -0.03, 0.055); geoBox(0.12, 0.032, 0.3, w, g, 0, -0.064, 0.055);
-  geoBox(0.114, 0.02, 0.12, w, g, 0, -0.005, 0.1);
-  return (M.shoes[col] = makeMesh(g));
+const lin4 = (h, a = 1) => [...hexLin(h), a];
+// team kit colours for one side (home = light jersey)
+function kitColors(T, home) {
+  return { base: home ? T.light : T.c1, trim: T.c2, num: home ? T.c1 : T.c3, side: home ? T.c1 : T.c2, sock: home ? '#e9e9e9' : T.c1, sockStripe: home ? T.c1 : T.c2 };
 }
-
 function createPlayer(d, team, slot, T, home) {
   buildPlayerMeshes();
   const r = d.r, s = d.height / 2.0;
@@ -1678,25 +2738,36 @@ function createPlayer(d, team, slot, T, home) {
     ctrl: null, mark: null, planted: false, stumbleT: 0, cool: { steal: 0, jump: 0, pass: 0, catch: 0, move: 0 },
     stats: { pts: 0, fgm: 0, fga: 0, tpm: 0, tpa: 0, ftm: 0, fta: 0, oreb: 0, dreb: 0, ast: 0, stl: 0, blk: 0, tov: 0, pf: 0, min: 0 },
     hot: 0, ai: { t: 0, decide: 0, spot: null, mode: null }, handL: new V3(), handR: new V3(), headP: new V3(), chestP: new V3(),
-    M: {},
+    M: {}, bones: new Float32Array(NBONES * 16), lodB: 2, lodH: 2, headAsset: null,
   };
-  for (const k of ['root', 'hips', 'pel', 'chest', 'neck', 'head', 'shL', 'elL', 'waL', 'shR', 'elR', 'waR', 'hipL', 'knL', 'anL', 'hipR', 'knR', 'anR', 'blob', 'ring']) p.M[k] = m4.create();
-  p.jerseyTex = texFromCanvas(makeJerseyCanvas(T, { num: d.num, last: d.last, skinHex: d.skin }, home), { repeat: true, aniso: 4 });
-  const skin = hexLin(d.skin), shortsCol = hexLin(home ? T.light : T.c1);
+  for (const k of ['root', 'hips', 'pel', 'abd', 'chest', 'neck', 'head', 'shL', 'elL', 'waL', 'shR', 'elR', 'waR', 'hipL', 'knL', 'anL', 'hipR', 'knR', 'anR', 'blob', 'ring']) p.M[k] = m4.create();
+  const L = p.look = d.look || (d.look = makeLook(d, d.lookSeed || 7000 + (team + 1) * 101 + slot * 13));
+  const ref = !!L.ref, K = kitColors(T, home), skin = lin4(d.skin), hair = lin4(d.hairCol);
+  p.printTex = ref ? texFromCanvas(makeRefJersey(), { repeat: true, aniso: 4 }) : texFromCanvas(makeJerseyPrints(T, d, home), { repeat: true, aniso: 4 });
+  const cloth = o => Mat(Object.assign({ mode: 2, spec: 0.22, shine: 12, rim: 0.22, sheen: 0.35, cull: false }, o));
   p.mats = {
-    skin: Mat({ color: [...skin, 1], spec: 0.38, shine: 26, rim: 0.32 }),
-    jersey: Mat({ tex: p.jerseyTex, spec: 0.28, shine: 14, rim: 0.28 }),
-    shorts: Mat({ color: [...shortsCol, 1], spec: 0.3, shine: 16, rim: 0.25 }),
-    hair: Mat({ color: [...hexLin(d.hairCol), 1], spec: 0.12, shine: 8, rim: 0.1 }),
-    sock: Mat({ color: home ? [0.85, 0.85, 0.85, 1] : [...hexLin(T.c1), 1], spec: 0.1, rim: 0.15 }),
-    acc: Mat({ color: [...hexLin(d.sleeve ? '#121212' : T.c2), 1], spec: 0.4, shine: 30, rim: 0.2 }),
-    band: Mat({ color: [...hexLin(home ? T.c1 : '#f2f2f2'), 1], spec: 0.2 }),
-    shoe: Mat({ spec: 0.45, shine: 40, rim: 0.15 }),
+    skin: Mat({ mode: 2, color: skin, sss: 1, spec: 0.26, shine: 18, rim: 0.24 }),
+    head: Mat({ mode: 2, head: true, color: skin, color2: lin4(L.lip), color3: hair, color4: [...hexLin(d.hairCol).map(c => c * 0.8), 1], sss: 1, spec: 0.28, shine: 18, rim: 0.24, face: null }),
+    hand: Mat({ mode: 2, color: skin, color2: lin4(shadeHex(d.skin, 0.28)), color3: lin4(shadeHex(d.skin, 0.4)), sss: 1, spec: 0.24, shine: 18, rim: 0.2 }),
+    eye: Mat({ mode: 2, color: [0.4, 0.38, 0.36, 1], color2: lin4(L.eye), color3: [0.004, 0.004, 0.004, 1], spec: 1.6, shine: 260, rim: 0, cast: false }),
+    top: ref ? cloth({ color: [0.8, 0.8, 0.8, 1], color2: [0.015, 0.015, 0.015, 1], color3: [0.8, 0.8, 0.8, 1], tex: p.printTex })
+      : cloth({ color: lin4(K.base), color2: lin4(K.trim), color3: lin4(K.side), tex: p.printTex }),
+    bottom: ref ? cloth({ color: [0.012, 0.012, 0.014, 1], sheen: 0.25, spec: 0.3, shine: 18 }) : cloth({ color: lin4(K.base), color2: lin4(K.trim), color3: lin4(K.side) }),
+    sock: cloth({ color: lin4(K.sock), color2: lin4(K.sockStripe), sheen: 0.2 }),
+    shoe: Mat({ mode: 2, color: lin4(d.shoe), color2: lin4(lumHex(d.shoe) > 0.5 ? '#1a1a1a' : '#f1f1f1'), color3: lin4(d.shoe === T.c2 ? T.c1 : T.c2), spec: 0.5, shine: 40, rim: 0.15 }),
+    acc: cloth({ color: lin4(d.sleeve ? '#121212' : T.c2), color2: lin4(T.c2), sheen: 0.45, spec: 0.35, shine: 30 }),
+    wrist: cloth({ color: lin4(home ? T.c1 : '#f2f2f2'), color2: lin4(T.c2), sheen: 0.2 }),
+    band: cloth({ color: lin4(home ? T.c1 : '#f2f2f2'), sheen: 0.2 }),
   };
-  p.shoeMesh = shoeMesh(d.shoe);
+  if (ref) { p.mats.shoe.color = [0.02, 0.02, 0.022, 1]; p.mats.shoe.color2 = [0.03, 0.03, 0.03, 1]; p.mats.shoe.color3 = [0.05, 0.05, 0.05, 1]; }
+  // sculpt this player's head in the background (generic head until it arrives)
+  const he = avHead(L, team < 0 ? 4 : 2);
+  p.headKey = he.key;
+  const setHead = a => { if (a && p.headKey === he.key) { p.headAsset = a; p.mats.head.face = a; } };
+  if (he.asset) setHead(he.asset); else he.p.then(setHead);
   return p;
 }
-function freePlayer(p) { if (p.jerseyTex) gl.deleteTexture(p.jerseyTex); p.jerseyTex = null; }
+function freePlayer(p) { if (p.printTex) gl.deleteTexture(p.printTex); p.printTex = null; p.headKey = null; }
 
 // ---------------- skeleton ----------------
 function legExt(hp, k) { return 0.48 * Math.cos(hp) + 0.46 * Math.cos(hp + k) + 0.085; }
@@ -1706,9 +2777,10 @@ function updateSkeleton(p) {
   m4.trs(X.root, p.x, p.y + hipY, p.z, 0, p.facing, 0, s);
   m4.mul(X.hips, X.root, m4.trs(t, 0, 0, 0, P[J.PP] * 0.35, P[J.PY] * 0.4, P[J.PR] * 0.4));
   m4.mul(X.pel, X.root, m4.trs(t, 0, 0, 0, P[J.PP], P[J.PY], P[J.PR]));
+  m4.mul(X.abd, X.pel, m4.trs(t, 0, 0.135, 0, P[J.SP] * 0.5, P[J.SY] * 0.5, P[J.SR] * 0.5));
   m4.mul(X.chest, X.pel, m4.trs(t, 0, 0.27, 0, P[J.SP], P[J.SY], P[J.SR]));
   m4.mul(X.neck, X.chest, m4.trs(t, 0, 0.33, 0, P[J.NP], P[J.NY], 0));
-  m4.mul(X.head, X.neck, m4.trs(t, 0, 0.12, 0, 0, 0, 0));
+  m4.mul(X.head, X.neck, m4.trs(t, 0, 0.1, 0, 0, 0, 0));
   const lUp = P[J.LSP] < -2 ? (-2 - P[J.LSP]) * 0.06 : 0, rUp = P[J.RSP] < -2 ? (-2 - P[J.RSP]) * 0.06 : 0;
   m4.mul(X.shL, X.chest, m4.trs(t, 0.205, 0.285 + lUp, 0, P[J.LSP], P[J.LSY], P[J.LSR]));
   m4.mul(X.elL, X.shL, m4.trs(t, 0, -0.355, 0, P[J.LE], 0, 0));
@@ -1784,19 +2856,37 @@ function animate(p, dt) {
   const T = p.actT, D = p.actD;
   switch (p.act) {
     case 'shoot': case 'ft': {
-      rate = 26; const [SP, E, SR, W, gSP, gE, gSR, gs] = shootArm(p);
-      if (T < D.gather) { const k = smooth(T / D.gather); crouch(t, k * (p.act === 'ft' ? 0.5 : 1)); t[SP] = -0.9 - 0.7 * k; t[E] = -1.75; t[gSP] = -0.9 - 0.5 * k; t[gE] = -1.5; t[gSR] = -gs * 0.1; t[SR] = gs * 0.05; }
-      else if (!D.released) {
-        const k = easeOut((T - D.gather) / Math.max(0.05, D.ideal - D.gather));
-        if (p.airborne) airLegs(t, 0.05); t[SP] = lerp(-1.6, -2.8, k); t[E] = lerp(-1.75, -1.6, k); t[W] = -0.45; t[SR] = gs * 0.08;
-        t[gSP] = lerp(-1.4, -2.45, k); t[gE] = -1.25; t[gSR] = -gs * 0.32; t[J.PP] = 0.0; t[J.NP] = -0.25; t[J.SP] = -0.04;
-        if (D.fade) { t[J.PP] = -0.18; t[J.SP] = -0.12; }
-      } else { if (p.airborne) airLegs(t, 0.05); t[SP] = -2.9; t[E] = -0.1; t[W] = 1.0; t[gSP] = -2.3; t[gE] = -0.6; t[gSR] = -gs * 0.45; t[J.NP] = -0.2; if (D.fade) t[J.PP] = -0.15; }
+      rate = 26; const [SP, E, SR, W, gSP, gE, gSR, gs] = shootArm(p), ft = p.act === 'ft';
+      if (T < D.gather) {
+        // dip: ball to the shot pocket, knees load
+        const k = smooth(T / D.gather); crouch(t, k * (ft ? 0.5 : 1.05));
+        t[SP] = lerp(-0.9, -1.25, k); t[E] = lerp(-1.6, -1.95, k); t[W] = -0.5 * k; t[SR] = gs * 0.06;
+        t[gSP] = lerp(-0.9, -1.15, k); t[gE] = -1.55; t[gSR] = -gs * 0.18; t[J.PP] += 0.06 * k; t[J.NP] = -0.18;
+      } else if (!D.released) {
+        // rise: ball up the midline to the set point above the forehead, elbow under the ball
+        const k = clamp((T - D.gather) / Math.max(0.05, D.ideal - D.gather), 0, 1), a = smooth(Math.min(1, k * 1.25));
+        if (p.airborne) { airLegs(t, 0.05); t[J.LA] = t[J.RA] = 0.55; }
+        t[SP] = lerp(-1.25, -2.62, a); t[E] = lerp(-1.95, -1.62, a); t[W] = lerp(-0.5, -0.78, a); t[SR] = gs * 0.1;
+        t[gSP] = lerp(-1.15, -2.4, a); t[gE] = lerp(-1.55, -1.2, a); t[gSR] = -gs * 0.34; t[J.PP] = 0; t[J.NP] = -0.28; t[J.SP] = -0.05;
+        if (D.fade) { t[J.PP] = -0.2; t[J.SP] = -0.14; if (p.airborne) { t[gSP === J.LSP ? J.RHP : J.LHP] = -0.55; t[gSP === J.LSP ? J.RK : J.LK] = 0.7; } }
+      } else {
+        // release and hold the follow-through: arm locked, wrist snapped down, guide hand peels off
+        if (p.airborne) { airLegs(t, 0.05); t[J.LA] = t[J.RA] = 0.55; }
+        t[SP] = -2.92; t[E] = -0.08; t[W] = 1.15; t[SR] = gs * 0.06; t[gSP] = -2.35; t[gE] = -0.55; t[gSR] = gs * 0.42; t[J.NP] = -0.22;
+        if (D.fade) t[J.PP] = -0.15;
+      }
       break;
     }
     case 'layup': {
       rate = 24; const [SP, E, SR, W, gSP, gE, gSR, gs] = shootArm(p);
-      if (T < D.gather) { const k = T / D.gather; setArmPair(t, -0.8, -1.5, -0.1); crouch(t, 0.3 * k); }
+      if (T < D.gather) {
+        const k = T / D.gather; setArmPair(t, -0.8, -1.5, -0.1); crouch(t, 0.3 * k);
+        if (D.euro) {
+          // long side-steps: lean into each step and swing the ball away from the defender
+          const sd = T < 0.22 ? D.side : -D.side, lr = Math.sign(-D.uz * sd * fc - D.ux * sd * fs) || 1;
+          t[J.PR] = -lr * 0.24; t[J.SY] = lr * 0.38; t[J.NY] = -lr * 0.25; crouch(t, 0.38); t[J.PP] += 0.08;
+        }
+      }
       else { const k = clamp((T - D.gather) / 0.32, 0, 1); const takeL = !p.lefty;
         t[takeL ? J.LHP : J.RHP] = 0.12; t[takeL ? J.LK : J.RK] = 0.12; t[takeL ? J.LA : J.RA] = 0.5; t[takeL ? J.RHP : J.LHP] = -1.45; t[takeL ? J.RK : J.LK] = 1.7;
         t[SP] = lerp(-1.5, -2.95, k); t[E] = lerp(-1.3, -0.12, k); t[W] = D.released ? 0.9 : -0.2; t[gSP] = -1.6; t[gE] = -1.2; t[gSR] = -gs * 0.4; t[J.NP] = -0.25; t[J.PP] = 0.08; }
@@ -1806,13 +2896,33 @@ function animate(p, dt) {
       rate = 22; const st = D.style, [SP, E, SR, W, gSP, gE, gSR, gs] = shootArm(p);
       if (D.phase === 'gather') { crouch(t, 1.3); setArmPair(t, -0.6, -1.4, -0.12); t[J.PP] = 0.4; }
       else if (D.phase === 'fly') {
-        const k = clamp(D.k, 0, 1); airLegs(t, 0.9);
-        if (st === 0) setArmPair(t, lerp(-1.4, -3.3, k), -1.0, -0.1);
-        else if (st === 1) { t[SP] = lerp(-1.3, -2.95, k); t[E] = lerp(-1.0, -0.15, k); t[gSP] = -1.1; t[gSR] = -gs * 0.75; t[gE] = -0.8; }
-        else { t[SP] = lerp(-1.5, -3.5, k); t[E] = -1.3; t[gSP] = -1.0; t[gSR] = -gs * 0.7; t[gE] = -0.7; t[J.SP] = -0.15; }
-        t[J.NP] = -0.2;
-      } else if (D.phase === 'hang') { setArmPair(t, -2.95, -0.2, -0.18); airLegs(t, 0.25); t[J.PP] = 0.12 + Math.sin(T * 10) * 0.05; }
-      else { setArmPair(t, -1.2, -0.5, -0.3); airLegs(t, 0.2); }
+        const k = clamp(D.k, 0, 1); airLegs(t, 0.9); t[J.NP] = -0.2;
+        // wind-up to k = .7, then hammer through the rim
+        const wa = smooth(Math.min(1, k / 0.7)), wb = smooth(clamp((k - 0.7) / 0.3, 0, 1));
+        if (st === 0) { setArmPair(t, lerp(lerp(-1.2, -3.45, wa), -2.7, wb), lerp(lerp(-1.3, -1.75, wa), -0.35, wb), -0.1); t[J.SP] = lerp(-0.22 * wa, 0.18, wb); }
+        else if (st === 1) { t[SP] = lerp(-1.3, -2.95, k); t[E] = lerp(-1.0, -0.15, k); t[gSP] = -1.0; t[gSR] = gs * 0.55; t[gE] = -0.6; }
+        else if (st === 2) {
+          // tomahawk: ball cocked far behind the head, legs kick up behind
+          t[SP] = lerp(lerp(-1.4, -3.6, wa), -2.65, wb); t[E] = lerp(lerp(-1.3, -1.9, wa), -0.3, wb); t[SR] = gs * 0.12; t[W] = lerp(-0.6, 0.9, wb);
+          t[gSP] = -1.15; t[gSR] = gs * 0.7; t[gE] = -0.5; t[J.SP] = lerp(-0.28 * wa, 0.2, wb); t[J.SY] = -gs * 0.25 * wa * (1 - wb);
+          airLegs(t, 1.15); t[J.LHP] += 0.35; t[J.RHP] += 0.35;
+        } else if (st === 3) {
+          // windmill: straight arm makes a full circle (down, back, over the top) into the slam
+          t[SP] = -0.9 + 4.45 * smooth(k); t[E] = -0.18; t[SR] = gs * 0.12; t[W] = 0.3;
+          t[gSP] = -1.05; t[gSR] = gs * 0.75; t[gE] = -0.5; t[J.SY] = -gs * 0.2 * Math.sin(k * PI); t[J.PR] = gs * 0.08;
+        } else if (st === 4) {
+          // reverse: turns his back to the rim and throws it down over his head
+          setArmPair(t, lerp(-1.3, -3.25, smooth(k)), lerp(-1.4, -0.5, k), -0.14); t[J.SP] = -0.25 * k; t[J.NP] = -0.38; airLegs(t, 0.6);
+        } else {
+          // 360: ball tucked at the chest through the spin, legs tucked, then up and through
+          const a2 = smooth(clamp((k - 0.62) / 0.38, 0, 1)); setArmPair(t, lerp(-0.95, -3.05, a2), lerp(-1.65, -0.35, a2), -0.12); airLegs(t, 1.15 - 0.55 * a2); t[J.PP] = 0.2 * (1 - a2);
+        }
+      } else if (D.phase === 'hang') {
+        const sw = Math.sin(T * 10) * 0.05;
+        if (st === 0 || st === 5) { setArmPair(t, -2.95, -0.2, -0.18); airLegs(t, 0.25); t[J.PP] = 0.12 + sw; }
+        else if (st === 4) { setArmPair(t, -3.3, -0.25, -0.15); airLegs(t, 0.35); t[J.SP] = -0.2; t[J.NP] = -0.3; }
+        else { t[SP] = -2.95; t[E] = -0.15; t[SR] = gs * 0.05; t[W] = 0.4; t[gSP] = -0.6; t[gSR] = gs * 0.7; t[gE] = -0.5; airLegs(t, 0.5); t[J.PP] = 0.1 + sw; }
+      } else { setArmPair(t, -1.2, -0.5, -0.3); airLegs(t, 0.2); }
       break;
     }
     case 'pass': { rate = 30; const k = clamp(T / 0.12, 0, 1); setArmPair(t, lerp(-0.8, -1.45, k), lerp(-1.7, -0.22, k), -0.1); t[J.PP] += 0.1; if (D.bounce) { t[J.LSP] += 0.45; t[J.RSP] += 0.45; } if (D.lob) { t[J.LSP] -= 0.9; t[J.RSP] -= 0.9; } break; }
@@ -1824,11 +2934,50 @@ function animate(p, dt) {
       else { setArmPair(t, -2.9, -0.2, -0.1); }
       break;
     }
-    case 'cross': { rate = 22; t[J.PR] = -p.dribHand * 0.16; t[J.SR] = -p.dribHand * 0.1; crouch(t, 0.45); setArmPair(t, -0.6, -0.9, 0.2); break; }
+    case 'cross': {
+      rate = 22; const k = clamp(T / (D.dur || 0.3), 0, 1), rh = p.dribHand, fh = -rh;   // receiving hand, from hand (+1 = right)
+      const fSP = fh > 0 ? J.RSP : J.LSP, fE = fh > 0 ? J.RE : J.LE, fSR = fh > 0 ? J.RSR : J.LSR;
+      const rSP = rh > 0 ? J.RSP : J.LSP, rE = rh > 0 ? J.RE : J.LE, rSR = rh > 0 ? J.RSR : J.LSR;
+      if (D.kind === 'btl') {
+        // between the legs: receiving-side foot steps through, ball pushed under the hips
+        const lead = rh > 0 ? [J.RHP, J.RK, J.RA] : [J.LHP, J.LK, J.LA], back = rh > 0 ? [J.LHP, J.LK, J.LA] : [J.RHP, J.RK, J.RA];
+        crouch(t, 0.62); t[J.PP] += 0.2; t[lead[0]] = -0.9; t[lead[1]] = 1.1; t[lead[2]] = -0.35; t[back[0]] = 0.32; t[back[1]] = 0.6; t[back[2]] = 0.2;
+        t[fSP] = lerp(-0.6, 0.05, k); t[fE] = -0.35; t[fSR] = fh * 0.18; t[rSP] = lerp(0.12, -0.5, k); t[rE] = lerp(-0.25, -0.85, k); t[rSR] = -rh * 0.35;
+        t[J.SY] = rh * 0.12; t[J.NP] = -0.1;
+      } else if (D.kind === 'btb') {
+        // behind the back: from-arm swings back around the hip, shoulders turn with it
+        const sw = Math.sin(Math.min(1, k * 1.6) * PI * 0.5);
+        crouch(t, 0.5); t[J.PP] += 0.1; t[fSP] = lerp(-0.45, 0.85, sw); t[fE] = lerp(-0.9, -0.55, sw); t[fSR] = fh * 0.22;
+        t[rSP] = lerp(-0.3, -0.6, k); t[rE] = -0.75; t[rSR] = -rh * 0.45; t[J.SY] = rh * 0.28 * sw; t[J.PR] = rh * 0.08;
+      } else { t[J.PR] = -rh * 0.16; t[J.SR] = -rh * 0.1; crouch(t, 0.45); setArmPair(t, -0.6, -0.9, 0.2); }
+      break;
+    }
+    case 'spin': {
+      // reverse pivot: plant the far foot, swing the ball-side leg around, arm bar out for balance
+      rate = 24; const k = clamp(T / D.dur, 0, 1), dh = D.dir, sk = Math.sin(k * PI);
+      const bSP = dh > 0 ? J.RSP : J.LSP, bE = dh > 0 ? J.RE : J.LE, bSR = dh > 0 ? J.RSR : J.LSR;
+      const oSP = dh > 0 ? J.LSP : J.RSP, oE = dh > 0 ? J.LE : J.RE, oSR = dh > 0 ? J.LSR : J.RSR;
+      const sw = dh > 0 ? [J.RHP, J.RK] : [J.LHP, J.LK];
+      crouch(t, 0.55); t[J.PP] += 0.16; t[sw[0]] = -0.2 - 0.55 * sk; t[sw[1]] += 0.6 * sk;
+      t[bSP] = -0.35; t[bE] = -1.25; t[bSR] = dh * 0.1; t[oSP] = -0.75; t[oE] = -0.55; t[oSR] = dh * 0.95;
+      t[J.PR] = dh * 0.14 * sk; t[J.NY] = -dh * 0.5 * sk; t[J.SY] = -dh * 0.2 * sk;
+      break;
+    }
     case 'stepback': { rate = 22; crouch(t, 0.5); t[J.PP] = -0.05; setArmPair(t, -0.75, -1.5, -0.1); break; }
     case 'pumpfake': { rate = 24; const k = Math.sin(clamp(T / 0.35, 0, 1) * PI); const [SP, E] = shootArm(p); setArmPair(t, -0.85 - 1.0 * k, -1.6, -0.1); t[SP] = -0.9 - 1.5 * k; t[J.NP] = -0.2 * k; crouch(t, 0.3 * (1 - k)); break; }
     case 'stumble': { rate = 16; t[J.PR] = Math.sin(T * 11) * 0.25; t[J.PP] = -0.25; t[J.LSR] = 1.1 + Math.sin(T * 13) * 0.3; t[J.RSR] = -1.0; t[J.LSP] = -0.6; crouch(t, 0.3); break; }
-    case 'celebrate': { rate = 14; const pump = Math.sin(T * 13) * 0.25; t[J.RSP] = -2.6 + pump; t[J.RE] = -1.5; t[J.RSR] = -0.2; t[J.LSR] = 0.5; t[J.LE] = -1.1; t[J.SP] = -0.12; t[J.NP] = -0.2; break; }
+    case 'celebrate': {
+      rate = 14; const cs = D.style || 'pump';
+      if (cs === 'flex') { const sh = Math.sin(T * 9) * 0.06; t[J.LSR] = 1.35; t[J.RSR] = -1.35; t[J.LSP] = t[J.RSP] = -1.55 + sh; t[J.LE] = t[J.RE] = -2.15; t[J.SP] = -0.16; t[J.NP] = -0.12; crouch(t, 0.3); }
+      else if (cs === 'roar') { t[J.LSP] = t[J.RSP] = 0.3; t[J.LSR] = 0.6; t[J.RSR] = -0.6; t[J.LE] = t[J.RE] = -0.6; t[J.SP] = -0.24 + Math.sin(T * 22) * 0.02; t[J.NP] = -0.4; crouch(t, 0.45); t[J.PP] += 0.12; }
+      else if (cs === 'chest') { const beat = Math.abs(Math.sin(T * 8)); t[J.RSP] = -1.05 - 0.18 * beat; t[J.RSR] = 0.35; t[J.RE] = -2.2 + 0.4 * beat; t[J.LSR] = 0.45; t[J.LE] = -0.4; t[J.SP] = -0.1; t[J.NP] = -0.25; }
+      else if (cs === 'hold') { const [SP, E, SR, W] = shootArm(p); t[SP] = -2.9; t[E] = -0.1; t[W] = 1.2; t[SR] = 0; t[J.NP] = -0.05 + Math.sin(T * 6) * 0.06; }
+      else if (cs === 'three') { t[J.RSP] = -2.9; t[J.RE] = -0.15; t[J.RSR] = -0.12; t[J.LSP] = -2.9; t[J.LE] = -0.15; t[J.LSR] = 0.12; t[J.NP] = -0.25; t[J.PR] = Math.sin(T * 7) * 0.06; }
+      else if (cs === 'point') { t[J.RSP] = -1.8; t[J.RE] = -0.06; t[J.RSR] = -0.55; t[J.LSR] = 0.3; t[J.LE] = -0.5; t[J.NY] = -0.35; t[J.SY] = -0.15; }
+      else if (cs === 'wag') { t[J.RSP] = -1.95; t[J.RE] = -0.7; t[J.RSR] = -0.1; t[J.RSY] = Math.sin(T * 18) * 0.45; t[J.NY] = Math.sin(T * 9) * 0.25; t[J.LSR] = 0.3; }
+      else { const pump = Math.sin(T * 13) * 0.25; t[J.RSP] = -2.6 + pump; t[J.RE] = -1.5; t[J.RSR] = -0.2; t[J.LSR] = 0.5; t[J.LE] = -1.1; t[J.SP] = -0.12; t[J.NP] = -0.2; }
+      break;
+    }
     case 'knees': { rate = 6; t[J.PP] = 0.7; t[J.SP] = 0.15; setArmPair(t, -0.55, -0.12, 0.22); t[J.LHP] = t[J.RHP] = -0.3; t[J.LK] = t[J.RK] = 0.5; t[J.LA] = t[J.RA] = -0.2; break; }
     case 'inbound': { rate = 12; setArmPair(t, -2.55, -1.0, -0.15); break; }
     case 'catchready': { setArmPair(t, -1.1, -0.5, -0.12); break; }
@@ -1836,6 +2985,8 @@ function animate(p, dt) {
   }
   if (p.ai && p.ai.catchReady && !p.act && !(GAME.ball && GAME.ball.holder === p)) setArmPair(t, -1.05, -0.5, -0.12);
   const k = 1 - Math.exp(-rate * dt), P = p.pose;
+  if (P[J.LSP] > PI && t[J.LSP] <= PI) P[J.LSP] -= TAU;
+  if (P[J.RSP] > PI && t[J.RSP] <= PI) P[J.RSP] -= TAU;
   for (let i = 0; i < NJ; i++) P[i] += (t[i] - P[i]) * k;
 }
 
@@ -1862,7 +3013,8 @@ function movePlayer(p, dt) {
   p.vx += dvx; p.vz += dvz;
   p.x += p.vx * dt; p.z += p.vz * dt;
   const spd = Math.hypot(p.vx, p.vz);
-  if (p.faceT !== null && p.faceT !== undefined) p.facing = dampAngle(p.facing, p.faceT, 9, dt);
+  if (p.act === 'spin') { /* facing is scripted by the spin */ }
+  else if (p.faceT !== null && p.faceT !== undefined) p.facing = dampAngle(p.facing, p.faceT, 9, dt);
   else if (spd > 0.6) p.facing = dampAngle(p.facing, Math.atan2(p.vx, p.vz), 7 + 3 / (spd + 0.5), dt);
   if (p.inSprint && spd > 2) p.energy = Math.max(0, p.energy - dt * 0.11); else p.energy = Math.min(1, p.energy + dt * (spd < 1.5 ? 0.12 : 0.06));
   // AI players respect the lines (humans can still step out)
@@ -1893,19 +3045,24 @@ function resolveCollisions(list) {
 const RING_COLS = [[0.25, 0.75, 2.2], [2.2, 0.35, 0.3], [0.4, 2.0, 0.6], [2.0, 1.6, 0.2]];
 const decalMats = { blob: null, ring: [], mark: null, ballBlob: null };
 function drawPlayer(p, ringIdx) {
-  const X = p.M, m = p.mats, d = p.d;
-  drawMesh(M.torso, X.chest, m.jersey); drawMesh(M.shorts, X.hips, m.shorts);
-  drawMesh(M.neck, X.neck, m.skin); drawMesh(M.head, X.head, m.skin);
-  if (d.hair) drawMesh(M.hair[d.hair], X.head, m.hair);
-  if (d.beard) drawMesh(M.beard, X.head, m.hair);
-  if (d.headband) drawMesh(M.band, X.head, m.band);
-  drawMesh(d.sleeve > 0 ? M.sleeve : M.uarm, X.shL, d.sleeve > 0 ? m.acc : m.skin); drawMesh(d.sleeve < 0 ? M.sleeve : M.uarm, X.shR, d.sleeve < 0 ? m.acc : m.skin);
-  drawMesh(M.farm, X.elL, m.skin); drawMesh(M.farm, X.elR, m.skin); drawMesh(M.hand, X.waL, m.skin); drawMesh(M.hand, X.waR, m.skin);
-  for (const [hip, kn, an] of [[X.hipL, X.knL, X.anL], [X.hipR, X.knR, X.anR]]) {
-    drawMesh(M.thigh, hip, m.shorts); drawMesh(M.knee, hip, m.skin); drawMesh(M.shin, kn, m.skin); drawMesh(M.sock, kn, m.sock);
-    drawMesh(p.shoeMesh, an, m.shoe);
+  const X = p.M, m = p.mats, d = p.d, L = p.look, bd = AVA.body[L.body === undefined ? 1 : L.ref ? 3 : L.body], S = AVA.shared;
+  if (bd && S) {
+    avBones(p); avLod(p);
+    const B = p.bones, lb = p.lodB, hd = p.headAsset || S.head0;
+    if (!m.head.face) m.head.face = hd;
+    drawChar(bd.body, B, m.skin, lb);
+    drawChar(hd.head, B, m.head, p.lodH);
+    if (p.lodH < 2) drawChar(S.eyesL, B, m.eye, 0);
+    drawChar(S.hands, B, m.hand, lb);
+    drawChar(bd.top, B, m.top, lb);
+    drawChar(bd.bottom, B, m.bottom, lb);
+    if (!L.ref) drawChar(bd.socks, B, m.sock, lb);
+    drawChar(S.shoes, B, m.shoe, lb);
+    if (d.sleeve) drawChar(d.sleeve > 0 ? bd.sleeveL : bd.sleeveR, B, m.acc, lb);
+    if (d.legSleeve) drawChar(bd.legL, B, m.acc, lb);
+    if (L.wrist & 1) drawChar(S.wristL, B, m.wrist, lb); if (L.wrist & 2) drawChar(S.wristR, B, m.wrist, lb);
+    if (hd.band && hd.band.length && d.headband) drawChar(hd.band, B, m.band, Math.min(p.lodH, 1));
   }
-  if (d.legSleeve) drawMesh(M.legSleeve, X.knL, m.acc);
   // contact shadow + indicator ring
   if (!decalMats.blob) {
     decalMats.blob = Mat({ tex: TEX.glow, decal: true, blend: 'alpha', unlit: true, color: [0, 0, 0, 0.5] });
@@ -2046,11 +3203,34 @@ function ballFollowHolder(b, dt) {
     else { const u = (t - 0.5) / 0.5, e = 1 - (1 - u) * (1 - u); b.pos.set(lerp(cx, h.x, u), lerp(BR, top, e), lerp(cz, h.z, u)); }
     b.spin.set(p.vz / BR * 0.6, 0, -p.vx / BR * 0.6);
   } else if (p.act === 'cross') {
-    const D = p.actD, t = clamp(p.actT / 0.3, 0, 1), a = D.from > 0 ? p.handR : p.handL, c = D.from > 0 ? p.handL : p.handR;
-    const fx = Math.sin(p.facing), fz = Math.cos(p.facing), mx = p.x + fx * 0.42 + p.vx * 0.1, mz = p.z + fz * 0.42 + p.vz * 0.1;
-    if (t < 0.5) { const u = t / 0.5; b.pos.set(lerp(a.x, mx, u), lerp(a.y - 0.1, BR, u * u), lerp(a.z, mz, u)); }
-    else { const u = (t - 0.5) / 0.5; b.pos.set(lerp(mx, c.x, u), lerp(BR, c.y - 0.1, 1 - (1 - u) ** 2), lerp(mz, c.z, u)); }
-    if (D.bounced !== true && t >= 0.5) { D.bounced = true; ballEvent('dribble', 1); }
+    const D = p.actD, t = clamp(p.actT / (D.dur || 0.3), 0, 1), a = D.from > 0 ? p.handR : p.handL, c = D.from > 0 ? p.handL : p.handR;
+    const fx = Math.sin(p.facing), fz = Math.cos(p.facing);
+    if (D.kind === 'btb') {
+      // behind the back: wrap around the hips, bounce out on the far side
+      const lx = fz, lz = -fx, sd = D.from, bx = p.x - fx * 0.27, bz = p.z - fz * 0.27, by = 0.86 * p.s;
+      const gx = p.x + lx * sd * 0.42 + fx * 0.24 + p.vx * 0.1, gz = p.z + lz * sd * 0.42 + fz * 0.24 + p.vz * 0.1;
+      if (t < 0.4) { const u = smooth(t / 0.4), w = Math.sin(u * PI) * 0.07; b.pos.set(lerp(a.x, bx, u) - fx * w, lerp(a.y - 0.1, by, u), lerp(a.z, bz, u) - fz * w); }
+      else if (t < 0.7) { const u = (t - 0.4) / 0.3; b.pos.set(lerp(bx, gx, u), lerp(by, BR, u * u), lerp(bz, gz, u)); }
+      else { const u = (t - 0.7) / 0.3; b.pos.set(lerp(gx, c.x, u), lerp(BR, c.y - 0.1, 1 - (1 - u) ** 2), lerp(gz, c.z, u)); }
+      if (D.bounced !== true && t >= 0.7) { D.bounced = true; ballEvent('dribble', 1); }
+    } else {
+      // front crossover bounces out in front; between-the-legs bounces under the hips
+      const btl = D.kind === 'btl', ahead = btl ? -0.06 : 0.42, lead = btl ? 0.02 : 0.1, mx = p.x + fx * ahead + p.vx * lead, mz = p.z + fz * ahead + p.vz * lead;
+      if (t < 0.5) { const u = t / 0.5; b.pos.set(lerp(a.x, mx, u), lerp(a.y - 0.1, BR, u * u), lerp(a.z, mz, u)); }
+      else { const u = (t - 0.5) / 0.5; b.pos.set(lerp(mx, c.x, u), lerp(BR, c.y - 0.1, 1 - (1 - u) ** 2), lerp(mz, c.z, u)); }
+      if (D.bounced !== true && t >= 0.5) { D.bounced = true; ballEvent('dribble', 1); }
+    }
+  } else if (p.act === 'spin') {
+    // ball rides the outside hand through the turn, then one dribble into the other hand
+    const D = p.actD, k = clamp(p.actT / D.dur, 0, 1), a = D.dir > 0 ? p.handR : p.handL, c = D.dir > 0 ? p.handL : p.handR;
+    const fx = Math.sin(p.facing), fz = Math.cos(p.facing);
+    if (k < 0.55) b.pos.set(a.x + fx * 0.04, a.y - 0.1, a.z + fz * 0.04);
+    else {
+      const u = (k - 0.55) / 0.45, mx = p.x + fx * 0.36 + p.vx * 0.08, mz = p.z + fz * 0.36 + p.vz * 0.08;
+      if (u < 0.5) { const v = u / 0.5; b.pos.set(lerp(a.x, mx, v), lerp(a.y - 0.1, BR, v * v), lerp(a.z, mz, v)); }
+      else { const v = (u - 0.5) / 0.5; b.pos.set(lerp(mx, c.x, v), lerp(BR, c.y - 0.1, 1 - (1 - v) ** 2), lerp(mz, c.z, v)); }
+      if (D.bounced !== true && u >= 0.5) { D.bounced = true; ballEvent('dribble', 1); }
+    }
   } else ballHoldPos(p, b.pos);
   b.vel.set((b.pos.x - b.prev.x) / dt, (b.pos.y - b.prev.y) / dt, (b.pos.z - b.prev.z) / dt);
   b.prev.copy(b.pos);
@@ -2121,10 +3301,8 @@ function newGame(homeId, awayId, humans, opts = {}) {
   for (let i = 0; i < 3; i++) {
     const d = { first: 'Ref', last: 'OFFICIAL', num: [12, 34, 61][i], pos: 'REF', height: 1.88 + i * 0.03, r: { spd: 62, str: 60, vert: 40, reb: 0, stl: 0, blk: 0, ins: 0, mid: 0, thr: 0, ft: 0, pas: 0, hnd: 0, def: 0, dnk: 0 },
       skin: SKINS[[2, 7, 5][i]], hair: [1, 0, 2][i], hairCol: '#1a120c', beard: i === 1, sleeve: 0, headband: false, legSleeve: false, shoe: '#111111', lefty: false };
-    const rf = createPlayer(d, -1, i, refT, false);
-    if (rf.jerseyTex) gl.deleteTexture(rf.jerseyTex);
-    rf.jerseyTex = texFromCanvas(makeRefJersey(), { repeat: true }); rf.mats.jersey.tex = rf.jerseyTex;
-    rf.mats.shorts.color = [0.02, 0.02, 0.02, 1]; rf.mats.sock.color = [0.02, 0.02, 0.02, 1]; rf.maxSpd = 5.5;
+    d.look = makeLook(d, 9100 + i * 7, { ref: true, body: 3, hair: ['crop', 'bald', 'fade'][i], beard: ['none', 'goatee', 'stubble'][i] });
+    const rf = createPlayer(d, -1, i, refT, false); rf.maxSpd = 5.5;
     GAME.refs.push(rf);
   }
   GAME.humans = humans.map((h, i) => ({ ctrl: h.ctrl, team: h.team, player: null, idx: i, color: i, shootHeld: false, lastMoveT: 0 }));
@@ -2134,9 +3312,9 @@ function newGame(homeId, awayId, humans, opts = {}) {
   setupTipoff();
 }
 function makeRefJersey() {
-  const c = cnv(256, 128), x = c.getContext('2d'); x.fillStyle = '#e8e8e8'; x.fillRect(0, 0, 256, 128);
-  x.fillStyle = '#121212'; for (let i = 0; i < 256; i += 21) x.fillRect(i, 0, 10, 128);
-  x.fillStyle = '#121212'; x.beginPath(); x.ellipse(64, 0, 22, 14, 0, 0, PI); x.fill(); return c;
+  const c = cnv(512, 128), x = c.getContext('2d'); x.fillStyle = '#e6e6e6'; x.fillRect(0, 0, 512, 128);
+  x.fillStyle = '#121212'; for (let i = 0; i < 512; i += 512 / 26) x.fillRect(i, 0, 512 / 52, 128);
+  return c;
 }
 
 // ---------- placement helpers ----------
@@ -2330,7 +3508,7 @@ function endPeriod() {
   emit('period', { q, final, half: q === 2 });
 }
 function breakStep(dt) {
-  for (const p of GAME.all) { p.inX *= 0.95; p.inZ *= 0.95; p.faceT = null; if (GAME.over && GAME.phaseT > 0.6 && !p.act && p.team === (GAME.score[0] > GAME.score[1] ? 0 : 1)) { p.act = 'celebrate'; p.actT = 0; } }
+  for (const p of GAME.all) { p.inX *= 0.95; p.inZ *= 0.95; p.faceT = null; if (GAME.over && GAME.phaseT > 0.6 && !p.act && p.team === (GAME.score[0] > GAME.score[1] ? 0 : 1)) { p.act = 'celebrate'; p.actT = 0; p.actD = { style: pick(['pump', 'flex', 'roar', 'chest', 'point', 'three', 'pump']) }; } }
   if (GAME.phaseT < GAME.breakLen) return;
   if (GAME.over) { if (GAME.mode !== 'over') { GAME.mode = 'over'; emit('gameover', {}); } return; }
   GAME.quarter++;
@@ -2365,6 +3543,7 @@ function onScore(hoopIdx) {
   const andOne = shot && shot.fouled && kind !== 'ft';
   const ev = { team, pts, shooter, kind, assist, buzzer, andOne, dist: shot ? shot.dist : 0, contested: shot && shot.chance < 0.3 };
   emit('score', ev);
+  if (shooter && kind === 'three' && (!shooter.ctrl || shooter.autoAI) && !shooter.act && !shooter.airborne && chance(0.45)) startAct(shooter, 'celebrate', { style: pick(['hold', 'three', 'point']) }, 0.5);
   GAME.runs.push({ team, pts, t: GAME.t });
   if (shot && shot.ft) { B.state = 'dead'; ftShotDone(true); return; }
   B.state = 'dead'; B.shot = null; B.pass = null;
@@ -2377,6 +3556,7 @@ function onScore(hoopIdx) {
 // shot missed and resolved (touched rim/board then rebounded, or airball)
 function shotMissed(shot) {
   if (!shot || shot.resolved) return; shot.resolved = true;
+  emit('miss', { shot });
   if (shot.ft) { ftShotDone(false); if (!GAME.ftQueue) { setPhase('live'); GAME.clockRun = GAME.clock > 0; } }
   if (shot.fouled) { const sh = shot.shooter; whistle(() => setupFT(sh, shot.pts, 'shooting'), 1.0); }
   if (GAME.endPending) endPeriod();
@@ -2508,17 +3688,23 @@ function startDrive(p, wantDunk) {
   const c = contestInfo(p, hx);
   const dunkOK = canDunk && (wantDunk ? chance(0.35 + p.r.dnk / 130) : chance((p.r.dnk - 50) / 45)) && !(c.d < 0.6 && c.def.r.blk > 85 && chance(0.5));
   if (dunkOK) return startDunk(p);
-  startAct(p, 'layup', { gather: 0.2, released: false, kind: 'layup', hx, jumped: false }, 1);
+  const euro = spd > 3 && d > 2.2 && p.r.hnd > 62 && chance(0.22 + (p.r.hnd - 62) * 0.01);
+  const side = chance(0.5) ? 1 : -1, ux = dx / d, uz = dz / d;
+  startAct(p, 'layup', { gather: euro ? 0.5 : 0.2, released: false, kind: 'layup', hx, jumped: false, euro, side, ux, uz }, 1);
   p.dribbling = false; p.hold = 'pocket'; p.faceT = Math.atan2(dx, dz);
+  if (euro) emit('eurostep', { p });
   if (typeof aiNotify === 'function') aiNotify('shot', p);
   return true;
 }
 function startDunk(p) {
   const hx = hoopX(p.team), dx = hx - p.x, dz = -p.z, d = Math.hypot(dx, dz) || 1, ux = dx / d, uz = dz / d;
-  const style = p.r.dnk > 86 ? randi(0, 2) : randi(0, 1);
+  // 0 two-hand power, 1 one-hand, 2 tomahawk, 3 windmill, 4 reverse, 5 three-sixty
+  const k = p.r.dnk, pool = [0, 1, 1];
+  if (k > 74) pool.push(2, 2); if (k > 84) pool.push(3, 4); if (k > 90 && d > 1.6) pool.push(5);
+  const style = pick(pool);
   const slamY = Math.max(0.3, COURT.RIM_H + 0.22 - 2.36 * p.s);
   const ch = shotChance(p, 'dunk', hx);
-  startAct(p, 'dunk', { phase: 'gather', style, hx, ux, uz, slamY, fly: clamp(0.27 + d * 0.075, 0.42, 0.6), chance: ch.p, dist: d, sx: p.x, sz: p.z, ex: hx - ux * 0.43, ez: -uz * 0.43, kind: 'dunk' }, 0.7);
+  startAct(p, 'dunk', { phase: 'gather', style, rimF: Math.atan2(ux, uz), hx, ux, uz, slamY, fly: clamp(0.27 + d * 0.075, 0.42, 0.6), chance: ch.p, dist: d, sx: p.x, sz: p.z, ex: hx - ux * 0.43, ez: -uz * 0.43, kind: 'dunk' }, 0.7);
   p.dribbling = false; p.hold = 'pocket'; p.faceT = Math.atan2(dx, dz);
   if (typeof aiNotify === 'function') aiNotify('shot', p);
   emit('dunkstart', { p });
@@ -2600,26 +3786,36 @@ function releasePass(p) {
 // ---------- dribble moves ----------
 function startCross(p, ix, iz) {
   const B = GAME.ball; if (B.holder !== p || p.act || p.airborne || p.cool.move > 0) return false;
-  const hx = hoopX(p.team), away = ix * (p.x - hx) + iz * p.z > 0.4 * Math.hypot(p.x - hx, p.z);
+  const hx = hoopX(p.team), dh = Math.hypot(p.x - hx, p.z), away = ix * (p.x - hx) + iz * p.z > 0.4 * dh;
+  const d = p.mark && GAME.players[opp(p.team)].find(q => q.mark === p) || null;
+  const def = d || GAME.players[opp(p.team)].reduce((a, q) => Math.hypot(q.x - p.x, q.z - p.z) < Math.hypot(a.x - p.x, a.z - p.z) ? q : a);
+  const dd = Math.hypot(def.x - p.x, def.z - p.z), fx = Math.sin(p.facing), fz = Math.cos(p.facing);
+  const defAhead = ((def.x - p.x) * fx + (def.z - p.z) * fz) / (dd || 1) > 0.55;
   p.cool.move = 0.55;
-  if (away && Math.hypot(hx - p.x, p.z) < 9.5) {
-    startAct(p, 'stepback', {}, 1); const l = Math.hypot(ix, iz) || 1; p.vx = ix / l * 4.2; p.vz = iz / l * 4.2;
+  let move;
+  if (away && dh < 9.5) {
+    move = 'stepback'; startAct(p, 'stepback', {}, 1); const l = Math.hypot(ix, iz) || 1; p.vx = ix / l * 4.2; p.vz = iz / l * 4.2;
+  } else if (defAhead && dd < 1.9 && dh < 8.5 && Math.hypot(p.vx, p.vz) > 1.5 && p.r.hnd > 66 && chance(0.3)) {
+    // spin away from the defender, toward the dribble hand side
+    move = 'spin'; const dir = p.dribHand;
+    startAct(p, 'spin', { dir, f0: p.facing, fx, fz, dur: 0.46 }, 1); p.hold = 'hand';
   } else {
-    startAct(p, 'cross', { from: p.dribHand }, 1); p.dribHand = -p.dribHand;
-    const l = Math.hypot(ix, iz); if (l > 0.2) { p.vx += ix / l * 2.6; p.vz += iz / l * 2.6; }
+    const r = Math.random(), h = p.r.hnd;
+    const kind = h > 70 && r < 0.3 ? 'btl' : h > 76 && r < 0.52 ? 'btb' : 'front';
+    move = kind === 'front' ? 'cross' : kind;
+    startAct(p, 'cross', { from: p.dribHand, kind, dur: kind === 'front' ? 0.3 : kind === 'btl' ? 0.32 : 0.34 }, 1); p.dribHand = -p.dribHand;
+    const l = Math.hypot(ix, iz); if (l > 0.2) { p.vx += ix / l * (kind === 'btb' ? 2.2 : 2.6); p.vz += iz / l * (kind === 'btb' ? 2.2 : 2.6); }
   }
   p.dribbling = false;
   // ankle breaker
-  const d = p.mark && GAME.players[opp(p.team)].find(q => q.mark === p) || null;
-  const def = d || GAME.players[opp(p.team)].reduce((a, q) => Math.hypot(q.x - p.x, q.z - p.z) < Math.hypot(a.x - p.x, a.z - p.z) ? q : a);
-  const dd = Math.hypot(def.x - p.x, def.z - p.z);
   if (dd < 1.7 && !def.airborne && def.act !== 'stumble') {
-    let ch = 0.1 + (p.r.hnd - def.r.def) * 0.006 + (def.act === 'steal' ? 0.25 : 0) + (Math.hypot(def.vx, def.vz) > 3 ? 0.08 : 0);
+    let ch = 0.1 + (p.r.hnd - def.r.def) * 0.006 + (def.act === 'steal' ? 0.25 : 0) + (Math.hypot(def.vx, def.vz) > 3 ? 0.08 : 0) + (move === 'spin' || move === 'btb' ? 0.04 : 0);
     if (!GAME.teamHuman[def.team] && GAME.teamHuman[p.team]) ch *= 1.15;
-    if (chance(clamp(ch, 0.02, 0.45))) { startAct(def, 'stumble', {}, 0.3); def.stumbleT = 0.8; emit('ankles', { p, victim: def }); }
+    if (chance(clamp(ch, 0.02, 0.45))) { startAct(def, 'stumble', {}, 0.3); def.stumbleT = 0.8; emit('ankles', { p, victim: def, move }); }
   }
+  p.lastMove = move;
   if (typeof aiNotify === 'function') aiNotify('move', p);
-  emit('dribblemove', { p });
+  emit('dribblemove', { p, move });
   return true;
 }
 function startPumpFake(p) { if (p.act || GAME.ball.holder !== p) return; startAct(p, 'pumpfake', {}, 0.2); p.dribbling = false; if (typeof aiNotify === 'function') aiNotify('pump', p); }
@@ -2685,7 +3881,7 @@ function doBlock(d, sh, pre) {
   B.state = 'loose'; B.shot = null; B.pass = null; B.lastTouch = d; B.noCatch = 0.15;
   GAME.reb = { team: sh.team, t: GAME.t };
   d.stats.blk++; GAME.slowT = 0.35; GAME.shake = 0.25;
-  emit('block', { p: d, shooter: sh });
+  emit('block', { p: d, shooter: sh }); GAME.lastBlock = { p: d, t: GAME.t };
 }
 
 // ---------- fouls ----------
@@ -2710,7 +3906,7 @@ function onBump(a, b, rel) {
   if (set && chance(0.16)) callFoul(h, d, 'charge');
   else if (!set && chance(0.09)) { if (h.act === 'layup' || h.act === 'dunk') { h.actD.fouled = { fouler: d }; callFoul(d, h, 'shooting'); } else callFoul(d, h, 'block'); }
 }
-function onLand(p) { if (p.wantCelebrate) { p.wantCelebrate = false; if (!p.act) startAct(p, 'celebrate', {}, 0.4); } }
+function onLand(p) { if (p.wantCelebrate) { const st = p.wantCelebrate; p.wantCelebrate = false; if (!p.act) startAct(p, 'celebrate', { style: typeof st === 'string' ? st : 'pump' }, 0.4); } }
 
 // ---------- catching & rebounds ----------
 function checkCatch() {
@@ -2758,6 +3954,8 @@ function outOfBounds(lastTeam, x, z) {
   const team = opp(lastTeam), keep = team === GAME.poss ? Math.max(GAME.sc, 14) : 24;
   if (B.pass && B.pass.from.team === lastTeam) B.pass.from.stats.tov++;
   emit('out', { team });
+  const lb = GAME.lastBlock; GAME.lastBlock = null;
+  if (lb && GAME.t - lb.t < 3 && chance(0.6)) { lb.p.wantCelebrate = 'wag'; if (!lb.p.airborne) onLand(lb.p); }
   whistle(() => { setupInbound(team, Math.abs(x) > COURT.HL - 0.1 ? 'base' : 'side', x, z); GAME.sc = keep; });
 }
 function ballEvent(type, v, hi) {
@@ -2799,6 +3997,12 @@ function stepAction(p, dt) {
     case 'layup': {
       if (!D.jumped) {
         const dx = D.hx - p.x, dz = -p.z, d = Math.hypot(dx, dz) || 1; p.inX = dx / d; p.inZ = dz / d;
+        if (D.euro && T < D.gather) {
+          // two long side-steps: first one way, then back across the defender
+          const first = T < 0.22, sd = first ? D.side : -D.side, px = -D.uz * sd, pz = D.ux * sd, lat = first ? 2.5 : 2.9, fw = first ? 3.4 : 2.6;
+          p.vx = D.ux * fw + px * lat; p.vz = D.uz * fw + pz * lat; p.inX = p.vx / 4; p.inZ = p.vz / 4;
+          if (first !== D.wasFirst) { D.wasFirst = first; D.step = (D.step || 0) + 1; }
+        }
         if (T >= D.gather) {
           D.jumped = true; p.airborne = true; p.vy = p.jumpV * 0.84; p.hold = 'shoot';
           const tApex = p.vy / GRAV, hv = Math.min(Math.max(0, d - 1.05) / (tApex * 1.05), 3.4); p.vx = dx / d * hv; p.vz = dz / d * hv;
@@ -2812,11 +4016,14 @@ function stepAction(p, dt) {
     case 'dunk': {
       if (D.phase === 'gather') {
         const dx = D.ex - p.x, dz = D.ez - p.z, d = Math.hypot(dx, dz) || 1; p.inX = dx / d; p.inZ = dz / d; p.actSpeed = 0.6;
-        if (T >= 0.2) { D.phase = 'fly'; D.t0 = T; D.sx = p.x; D.sz = p.z; p.scripted = true; p.airborne = true; p.hold = D.style === 0 ? 'overhead' : 'shoot'; D.k = 0; emit('dunkfly', { p }); }
+        if (T >= 0.2) { D.phase = 'fly'; D.t0 = T; D.sx = p.x; D.sz = p.z; p.scripted = true; p.airborne = true; p.hold = D.style === 0 || D.style >= 4 ? 'overhead' : 'shoot'; D.k = 0; emit('dunkfly', { p }); }
       } else if (D.phase === 'fly') {
         const k = Math.min(1, (T - D.t0) / D.fly), e = easeOut(k); D.k = k;
         p.x = lerp(D.sx, D.ex, e); p.z = lerp(D.sz, D.ez, e); p.y = D.slamY * (1 - (1 - k) * (1 - k)); p.vx = p.vz = 0;
-        p.facing = dampAngle(p.facing, Math.atan2(D.hx - p.x, -p.z), 14, dt);
+        const rf = Math.atan2(D.hx - p.x, -p.z);
+        if (D.style === 5) p.facing = D.rimF + TAU * smooth(k * 1.08) * (D.spinDir || (D.spinDir = chance(0.5) ? 1 : -1));
+        else if (D.style === 4) p.facing = D.rimF + PI * smooth(k * 1.15) * (D.spinDir || (D.spinDir = chance(0.5) ? 1 : -1));
+        else p.facing = dampAngle(p.facing, rf, 14, dt);
         if (k >= 1) { if (B.holder === p) slam(p); D.phase = 'hang'; D.t1 = T; }
       } else if (D.phase === 'hang') {
         p.y = Math.max(0.2, D.slamY - 0.25);
@@ -2826,12 +4033,22 @@ function stepAction(p, dt) {
       break;
     }
     case 'pass': if (!D.released && T >= 0.1) { if (B.holder === p) releasePass(p); D.released = true; } if (T > 0.28) endAction(p); break;
-    case 'cross': case 'stepback': if (T > (p.act === 'cross' ? 0.3 : 0.34)) { endAction(p); if (B.holder === p) p.dribbling = true; } break;
+    case 'cross': case 'stepback': if (T > (p.act === 'cross' ? D.dur || 0.3 : 0.34)) { endAction(p); if (B.holder === p) { p.dribbling = true; p.dribPhase = 0; } } break;
+    case 'spin': {
+      const k = clamp(T / D.dur, 0, 1), e = smooth(k);
+      // reverse pivot: the ball-hand shoulder swings back (turn toward the ball side),
+      // the body carves out the other way around the defender
+      p.facing = D.f0 - TAU * e * D.dir;
+      const sx = D.fz * D.dir, sz = -D.fx * D.dir, lat = Math.sin(k * PI) * 2.4;
+      p.inX = D.fx; p.inZ = D.fz; p.vx = D.fx * 3.4 + sx * lat; p.vz = D.fz * 3.4 + sz * lat;
+      if (T > D.dur) { p.facing = D.f0; endAction(p); p.dribHand = -p.dribHand; if (B.holder === p) { p.dribbling = true; p.dribPhase = 0; } }
+      break;
+    }
     case 'pumpfake': if (T > 0.42) endAction(p); break;
     case 'steal': if (!D.resolved && T >= 0.12) resolveSteal(p); if (T > 0.36) endAction(p); break;
     case 'block': case 'jump': case 'tip': if (!p.airborne && T > 0.12) endAction(p); break;
     case 'stumble': if (T > 0.75) endAction(p); break;
-    case 'celebrate': if (T > 1.5) endAction(p); break;
+    case 'celebrate': if (T > (D.style === 'wag' ? 0.9 : D.style === 'hold' || D.style === 'three' || D.style === 'point' ? 1.2 : 1.5)) endAction(p); break;
     case 'clap': if (T > 1.1) endAction(p); break;
   }
 }
@@ -2844,7 +4061,7 @@ function slam(p) {
   B.noCatch = 0.45; GAME.lastShot = shot; p.stats.fga++;
   GAME.shake = make ? 0.6 : 0.3; GAME.slowT = make ? 0.5 : 0.2;
   emit('slam', { p, make, style: D.style });
-  if (make) p.wantCelebrate = chance(0.6);
+  if (make) p.wantCelebrate = chance(0.7) ? pick(['flex', 'roar', 'chest', 'flex', 'pump']) : false;
 }
 
 // ---------- main simulation step ----------
@@ -3645,7 +4862,7 @@ function endReplay() {
 
 // ===== 13_audio.js =====
 // ---------------------------------------------------------------------------
-// Audio: synthesized arena soundscape, SFX, music bed and PA announcer
+// Audio: synthesized arena soundscape, SFX and music bed (commentary lives in 13_booth.js)
 // ---------------------------------------------------------------------------
 const ARENA_NAMES = ['Harborfront Center', 'The Foundry', 'Sandstone Arena', 'Regency Hall', 'Glacier Dome', 'Circuit Center', 'Timberline Pavilion', 'Moonlight Garden'];
 const AU = { ctx: null, ready: false, cheer: 0, anticip: 0, hush: 0, boo: 0, chantT: 0, sqT: 0, layers: [] };
@@ -3676,7 +4893,7 @@ function audioUnlock() {
   AU.chatter = [layer(AU.pink, 'bandpass', 950, 0.9, -0.4), layer(AU.pink, 'bandpass', 1100, 0.9, 0.4)];
   AU.roar = [layer(AU.white, 'bandpass', 1500, 0.55, -0.5), layer(AU.pink, 'bandpass', 2300, 0.6, 0.5)];
   AU.ready = true; applyVolumes();
-  if (!VOX.voice && window.speechSynthesis) { pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
+  if (window.speechSynthesis) { boothVoices(); speechSynthesis.onvoiceschanged = boothVoices; }
 }
 function makeIR(ctx, sec) {
   const sr = ctx.sampleRate, n = Math.floor(sr * sec), b = ctx.createBuffer(2, n, sr);
@@ -3774,30 +4991,11 @@ function musicUpdate() {
   while (MUS.next < ctx.currentTime + 0.12) { musicStep(MUS.step, MUS.next); MUS.step = (MUS.step + 1) % 64; MUS.next += spb; }
 }
 
-// ---------- PA announcer (speech synthesis) ----------
-const VOX = { voice: null, last: 0 };
-function pickVoice() {
-  const vs = window.speechSynthesis ? speechSynthesis.getVoices() : []; if (!vs.length) return;
-  const en = vs.filter(v => /^en/i.test(v.lang));
-  VOX.voice = en.find(v => /Daniel|Alex|Fred|Aaron|Guy|David|Mark|Google UK English Male|Arthur|Rishi/i.test(v.name)) || en.find(v => /US|GB/i.test(v.lang)) || en[0] || null;
-}
-function say(text, prio = 1) {
-  if (!Settings.announcer || !window.speechSynthesis || !AU.ready || GAME.watchMute) return;
-  const now = performance.now(); if (prio < 2 && now - VOX.last < 2600) return;
-  try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); if (VOX.voice) u.voice = VOX.voice; u.rate = 1.04; u.pitch = 0.72; u.volume = clamp(Settings.master * 1.1, 0, 1); speechSynthesis.speak(u); VOX.last = now; } catch (e) { }
-}
-const LINES = {
-  three: n => pick([`${n} from downtown!`, `${n}, for three!`, `Bang! ${n} from deep!`, `${n} drains the three!`]),
-  dunk: n => pick([`${n} throws it down!`, `Slam by ${n}!`, `${n}, with authority!`, `Oh! ${n} hammers it home!`]),
-  score: n => pick([`${n} scores.`, `${n} with the bucket.`, `${n} gets it to go.`]),
-  block: n => pick([`Rejected by ${n}!`, `Get that out of here!`, `${n} says no!`]),
-  steal: n => pick([`Picked off by ${n}!`, `${n} with the steal!`]),
-};
-
 // ---------- event routing ----------
 function audioEvent(type, d) {
   if (!AU.ready || REPLAY.active && type !== 'replay') return;
   const B = GAME.ball, bx = B ? B.pos.x : 0, bz = B ? B.pos.z : 0, home = t => t === 0;
+  boothEvent(type, d);
   switch (type) {
     case 'dribble': SFX.bounce(3.5, bx, bz); break;
     case 'bounce': SFX.bounce(d.v || 3, bx, bz); break;
@@ -3812,22 +5010,14 @@ function audioEvent(type, d) {
       AU.cheer = Math.min(1.6, AU.cheer + (home(d.team) ? (big ? 1.1 : 0.6) : 0.12)); AU.anticip = 0;
       if (!home(d.team) && big) crowdShot('groan', 0.6);
       if (home(d.team)) crowdShot('clap', 1);
-      const n = d.shooter ? d.shooter.last : null;
-      if (n && d.kind !== 'ft') {
-        if (d.buzzer) say(`At the buzzer! ${n}!`, 2);
-        else if (d.andOne) say(`And one! ${n}!`, 2);
-        else if (d.kind === 'dunk') say(LINES.dunk(n), 2);
-        else if (d.pts === 3) say(LINES.three(n), 1);
-        else if (chance(0.22)) say(LINES.score(n));
-      }
       break;
     }
     case 'slam': if (B) SFX.slam(bx, bz); AU.cheer = Math.min(1.8, AU.cheer + 0.5); break;
     case 'dunkfly': AU.anticip = 1; break;
-    case 'block': SFX.slap(bx, bz); if (home(d.p.team)) { AU.cheer += 0.9; say(LINES.block(d.p.last), 1); } else crowdShot('ooh', 0.8); break;
-    case 'steal': SFX.slap(bx, bz); if (home(d.p.team)) { AU.cheer += 0.6; if (chance(0.5)) say(LINES.steal(d.p.last)); } else crowdShot('groan', 0.5); break;
+    case 'block': SFX.slap(bx, bz); if (home(d.p.team)) AU.cheer += 0.9; else crowdShot('ooh', 0.8); break;
+    case 'steal': SFX.slap(bx, bz); if (home(d.p.team)) AU.cheer += 0.6; else crowdShot('groan', 0.5); break;
     case 'deflect': SFX.slap(bx, bz); break;
-    case 'ankles': crowdShot('ooh', 1.3); AU.cheer += home(d.p.team) ? 0.8 : 0.2; say(`Ankles broken! What a move by ${d.p.last}!`, 2); break;
+    case 'ankles': crowdShot('ooh', 1.3); AU.cheer += home(d.p.team) ? 0.8 : 0.2; break;
     case 'airball': crowdShot('ooh', 0.6); if (!home(d.p.team)) { const t = AU.ctx.currentTime + 0.6; for (let i = 0; i < 2; i++) { chantSyllable(t + i * 1.0, 0.28, 650, 1700, false); chantSyllable(t + i * 1.0 + 0.36, 0.34, 550, 1100, false); } } break;
     case 'whistle': SFX.whistle(true); break;
     case 'toss': SFX.whistle(false); AU.anticip = 1; break;
@@ -3835,18 +5025,9 @@ function audioEvent(type, d) {
     case 'buzzer': SFX.buzzer(); break;
     case 'foul': if (d.p && home(d.p.team)) crowdShot('boo', 0.7); break;
     case 'ftsetup': break;
-    case 'hot': say(`${d.p.last} is feeling it!`, 1); break;
     case 'tipsetup': AU.anticip = 0.5; break;
     case 'tipwon': AU.cheer += 0.5; break;
-    case 'period': {
-      const q = d.q, T = GAME.teams;
-      if (d.final) { const w = GAME.score[0] > GAME.score[1] ? 0 : 1; AU.cheer = home(w) ? 2 : 0.3; if (!home(w)) crowdShot('groan', 1); say(`That's the ball game! ${T[w].city} wins it, ${Math.max(...GAME.score)} to ${Math.min(...GAME.score)}.`, 3); }
-      else if (d.half) say(`That's halftime here at ${ARENA_NAMES[T[0].id]}.`, 3);
-      else if (q >= 4) say(`We're going to overtime!`, 3);
-      else say(`That's the end of the ${['first', 'second', 'third'][q - 1]} quarter.`, 3);
-      break;
-    }
-    case 'intro': { const [H, A] = GAME.teams; say(`Welcome to ${ARENA_NAMES[H.id]}! Tonight, the ${A.city} ${A.name} visit your ${H.city} ${H.name}!`, 3); break; }
+    case 'period': if (d.final) { const w = GAME.score[0] > GAME.score[1] ? 0 : 1; AU.cheer = home(w) ? 2 : 0.3; if (!home(w)) crowdShot('groan', 1); } break;
     case 'replay': SFX.whoosh(); break;
     case 'meter': SFX.ding(d.grade === 'EXCELLENT'); break;
     case 'camera': case 'switchp': SFX.ui('nav'); break;
@@ -3863,9 +5044,10 @@ function audioUpdate(dt) {
   const base = GAME.mode === 'menu' ? 0.12 : (play ? 0.24 + close * 0.08 + late + R.excite * 0.15 : 0.16);
   const mur = base * (1 - AU.hush * 0.65), roar = Math.min(1.4, AU.cheer * 0.85 + AU.anticip * 0.22 + (ft && !ftHome ? 0.25 : 0) + late * 0.4);
   const jit = 0.9 + Math.sin(R.time * 0.7) * 0.06 + Math.sin(R.time * 1.9) * 0.04;
-  for (const g of AU.murmur) g.gain.setTargetAtTime(mur * 1.2 * jit, t, 0.15);
-  for (const g of AU.chatter) g.gain.setTargetAtTime(mur * 0.35 * (2 - jit), t, 0.2);
-  for (const g of AU.roar) g.gain.setTargetAtTime(roar * 0.55, t, 0.08);
+  boothPump(dt); BOOTH.duck = damp(BOOTH.duck, BOOTH.cur ? 1 : 0, BOOTH.cur ? 8 : 2.5, dt); const dk = 1 - 0.3 * BOOTH.duck;
+  for (const g of AU.murmur) g.gain.setTargetAtTime(mur * 1.2 * jit * dk, t, 0.15);
+  for (const g of AU.chatter) g.gain.setTargetAtTime(mur * 0.35 * (2 - jit) * dk, t, 0.2);
+  for (const g of AU.roar) g.gain.setTargetAtTime(roar * 0.55 * (1 - 0.18 * BOOTH.duck), t, 0.08);
   // home crowd "DE-FENSE" when the visitors run their half-court offense
   if (play && GAME.phase === 'live' && GAME.poss === 1 && GAME.ball.holder && frameU(1, GAME.ball.holder.x) < 9.5 && AU.cheer < 0.3) {
     AU.chantT -= dt;
@@ -3882,6 +5064,387 @@ function audioUpdate(dt) {
   musicUpdate();
 }
 
+// ===== 13_booth.js =====
+// ---------------------------------------------------------------------------
+// Broadcast booth: two-voice commentary (play-by-play + analyst) on speech synthesis.
+// Lines are queued with priorities and expiry so calls never pile up or go stale,
+// the analyst only follows the call it relates to, and the crowd ducks under speech.
+// ---------------------------------------------------------------------------
+const BOOTH = { pbp: null, col: null, q: [], cur: null, u: null, gapUntil: 0, used: new Map(), said: [], mentions: new Map(), last: {}, idleT: 16, duck: 0, possT: -9 };
+const NOVELTY_VOICE = /Albert|Bad News|Bahh|Bells|Boing|Bubbles|Cellos|Deranged|Good News|Hysterical|Jester|Organ|Superstar|Trinoids|Whisper|Wobble|Zarvox|Fred|Junior|Ralph|Kathy|Princess|Grandma|Grandpa|Eddy|Flo|Reed|Rocko|Sandy|Shelley/i;
+const MALE_VOICE = /\b(Guy|Christopher|Eric|Roger|Steffan|Andrew|Brian|Davis|Tony|Jason|Ryan|Thomas|William|Liam|Daniel|Alex|Aaron|Arthur|Evan|Nathan|Tom|Oliver|Rishi|Gordon|Lee|David|Mark|James|George|Connor|Mitchell|Male)\b/i;
+const FEMALE_VOICE = /\b(Aria|Jenny|Michelle|Ana|Emma|Ava|Samantha|Karen|Moira|Tessa|Serena|Susan|Allison|Zoe|Joelle|Noelle|Nicky|Zira|Sonia|Libby|Natasha|Clara|Hazel|Kate|Fiona|Victoria|Catherine|Female|Sara|Jane|Nancy|Molly|Emily|Ashley|Cora|Elizabeth|Monica)\b/i;
+function voiceScore(v) {
+  const n = v.name || '', lang = v.lang || '';
+  if (!/^en/i.test(lang)) return -1e3;
+  if (NOVELTY_VOICE.test(n)) return -500;
+  let s = 0;
+  if (/natural|neural/i.test(n)) s += 60;
+  if (/premium/i.test(n)) s += 45; else if (/enhanced/i.test(n)) s += 32;
+  if (/^Google (US|UK) English/i.test(n)) s += 26;
+  if (/Siri/i.test(n)) s += 18;
+  if (/Samantha|Alex|Daniel|Karen|Moira|Serena|Oliver|Arthur|Aaron|Nicky|Evan|Nathan|Tom|Ava|Allison|Susan|Zoe|Joelle|Noelle|Tessa/i.test(n)) s += 10;
+  if (/en[-_]US/i.test(lang)) s += 6; else if (/en[-_]GB/i.test(lang)) s += 5; else if (/en[-_](AU|CA|IE|NZ)/i.test(lang)) s += 3;
+  return s;
+}
+const voiceSex = v => MALE_VOICE.test(v.name) ? 'm' : FEMALE_VOICE.test(v.name) || /^Google US English$/i.test(v.name) ? 'f' : '?';
+function boothVoices() {
+  const vs = window.speechSynthesis ? speechSynthesis.getVoices() : []; if (!vs.length) return;
+  const r = vs.map(v => ({ v, s: voiceScore(v) })).filter(o => o.s > -100).sort((a, b) => b.s - a.s);
+  if (!r.length) return;
+  const a = r[0], sa = voiceSex(a.v), near = r.filter(o => o !== a && o.s >= a.s - 25 && o.v.name !== a.v.name);
+  // the analyst gets a different voice of similar quality, ideally a contrasting register
+  const b = near.find(o => sa !== '?' && voiceSex(o.v) !== '?' && voiceSex(o.v) !== sa) || near[0];
+  BOOTH.pbp = { voice: a.v, rate: 1.1, pitch: 1, net: a.v.localService === false };
+  BOOTH.col = b ? { voice: b.v, rate: 1.02, pitch: 1, net: b.v.localService === false } : { voice: a.v, rate: 0.96, pitch: 0.86, net: a.v.localService === false };
+}
+const boothOn = () => !!(Settings.announcer && window.speechSynthesis && AU.ready && !GAME.watchMute && !GAME.paused && GAME.mode !== 'menu');
+const bNow = () => performance.now() / 1000;
+
+// queue a line. o: prio (0-3), delay, ttl, ex (excitement 0-2), after (line it follows), keep (survives newer calls)
+function bSay(who, text, o = {}) {
+  if (!text || !boothOn()) return null;
+  const t = bNow(), it = { who, text, prio: o.prio || 1, delay: o.delay || 0, ttl: o.ttl || 2.5, ex: o.ex || 0, dep: o.after || null, keep: !!o.keep };
+  it.at = it.dep ? 1e9 : t + it.delay; it.exp = it.dep ? 1e9 : it.at + it.ttl;
+  if (o.after === null && 'after' in o) return null;   // the call it follows was never queued
+  // a fresh play-by-play call makes pending follow-ups to older plays stale
+  if (who === 'pbp' && !it.dep && !o.soft) BOOTH.q = BOOTH.q.filter(x => { if (x.dep && !x.keep) { x.dropped = true; return false; } return true; });
+  if (it.prio >= 2) {
+    // a new call supersedes older chatter that has not been spoken yet
+    BOOTH.q = BOOTH.q.filter(x => { if (x.prio < it.prio && !x.keep) { x.dropped = true; return false; } return true; });
+    // only a much bigger moment talks over a line in progress
+    if (BOOTH.cur && BOOTH.cur.prio + 2 <= it.prio && t - BOOTH.cur.t0 > 0.12) boothCut();
+  }
+  BOOTH.q.push(it);
+  return it;
+}
+function boothCut() {
+  const c = BOOTH.cur; if (!c) return;
+  c.done = true; c.cut = true; BOOTH.cur = null; BOOTH.gapUntil = bNow() + 0.1;
+  try { speechSynthesis.cancel(); } catch (e) { }
+}
+function boothHush() { for (const x of BOOTH.q) x.dropped = true; BOOTH.q.length = 0; if (BOOTH.cur) boothCut(); }
+function boothSpeak(it, t) {
+  if (!BOOTH.pbp) boothVoices();
+  const V = it.who === 'pbp' ? BOOTH.pbp : BOOTH.col, u = new SpeechSynthesisUtterance(it.text);
+  if (V) { u.voice = V.voice; u.lang = V.voice.lang; }
+  u.rate = (V ? V.rate : 1) * (1 + 0.06 * it.ex); u.pitch = (V ? V.pitch : 1) * (1 + 0.04 * it.ex);
+  u.volume = clamp(Settings.master * 1.2, 0, 1);
+  const words = it.text.split(/\s+/).length;
+  it.t0 = t; it.deadline = t + 1.4 + words / (2.4 * u.rate) + (V && V.net ? 2 : 0);
+  it.fin = () => {
+    if (it.done) return; it.done = true;
+    const e = bNow();
+    for (const y of BOOTH.q) if (y.dep === it) { y.at = e + y.delay; y.exp = y.at + y.ttl; }
+    if (BOOTH.cur === it) { BOOTH.cur = null; BOOTH.gapUntil = e + (it.who === 'pbp' ? 0.12 : 0.28) + Math.random() * 0.22; }
+  };
+  u.onend = it.fin; u.onerror = it.fin;
+  BOOTH.cur = it; BOOTH.u = u; BOOTH.idleT = rand(10, 16);
+  BOOTH.said.push(it.text); if (BOOTH.said.length > 40) BOOTH.said.shift();
+  try { speechSynthesis.speak(u); } catch (e) { it.fin(); }
+}
+function boothPump(dt) {
+  if (!window.speechSynthesis) return;
+  if (!boothOn()) { if (BOOTH.cur || BOOTH.q.length) boothHush(); return; }
+  const t = bNow();
+  if (BOOTH.cur) { if (t < BOOTH.cur.deadline) return; BOOTH.cur.fin(); }   // watchdog for engines that never fire onend
+  if (t < BOOTH.gapUntil) return;
+  BOOTH.q = BOOTH.q.filter(x => { const dead = x.dropped || t > x.exp || (x.dep && (x.dep.dropped || x.dep.cut)); if (dead) x.dropped = true; return !dead; });
+  let best = null;
+  for (const x of BOOTH.q) if (t >= x.at && (!x.dep || x.dep.done) && (!best || x.prio > best.prio)) best = x;
+  if (best) { BOOTH.q.splice(BOOTH.q.indexOf(best), 1); boothSpeak(best, t); return; }
+  if (!BOOTH.q.length) { BOOTH.idleT -= dt; if (BOOTH.idleT <= 0) { BOOTH.idleT = rand(10, 16); boothIdle(); } }
+}
+
+// ---------- wording helpers ----------
+function fresh(key, arr) {
+  // rotate through a pool so the same line does not come back too soon
+  let used = BOOTH.used.get(key); if (!used) BOOTH.used.set(key, used = []);
+  let pool = arr.map((_, i) => i).filter(i => !used.includes(i));
+  if (!pool.length) { used.length = 0; pool = arr.map((_, i) => i); }
+  const i = pick(pool); used.push(i); if (used.length > Math.max(1, Math.floor(arr.length * 0.6))) used.shift();
+  return arr[i];
+}
+const freshText = arr => { const ok = arr.filter(s => s && !BOOTH.said.includes(s)); return ok.length ? pick(ok) : null; };
+function bN(p) { const k = BOOTH.mentions.get(p) || 0; BOOTH.mentions.set(p, k + 1); return k === 0 || (k > 6 && chance(0.1)) ? `${p.first} ${p.last}` : p.last; }
+const bCity = t => GAME.teams[t].city, bNick = t => GAME.teams[t].name;
+const ORDW = ['first', 'second', 'third', 'fourth'];
+const NUMW = ['zero', 'one', 'two', 'three', 'four', 'five'];
+function bScoreLine(team) {
+  const a = GAME.score[team], b = GAME.score[opp(team)], d = a - b;
+  if (!d) return pick([`All tied at ${a}.`, `We're even at ${a}.`]);
+  const lt = d > 0 ? team : opp(team), hi = Math.max(a, b), lo = Math.min(a, b);
+  return pick([`${bCity(lt)} up ${Math.abs(d)}, ${hi} to ${lo}.`, `It's ${hi} to ${lo}, ${bCity(lt)}.`, `${bCity(lt)} leads by ${Math.abs(d)}.`]);
+}
+function teamStats(t) {
+  const s = { pts: GAME.score[t], fgm: 0, fga: 0, tpm: 0, tpa: 0, reb: 0, tov: 0, ast: 0, stl: 0, blk: 0 };
+  for (const p of GAME.players[t]) { const q = p.stats; s.fgm += q.fgm; s.fga += q.fga; s.tpm += q.tpm; s.tpa += q.tpa; s.reb += q.oreb + q.dreb; s.tov += q.tov; s.ast += q.ast; s.stl += q.stl; s.blk += q.blk; }
+  return s;
+}
+function topScorer(t) { const l = t === undefined ? GAME.all : GAME.players[t]; return l.length ? l.reduce((a, p) => p.stats.pts > a.stats.pts ? p : a, l[0]) : null; }
+const STYLE_DESC = {
+  shoot: [c => `${c} will let it fly from anywhere`, c => `${c} lives and dies by the three`],
+  inside: [c => `${c} wants to pound it inside`, c => `${c} likes to play bully ball in the paint`],
+  pace: [c => `${c} wants to get out and run`, c => `${c} plays at a breakneck pace`],
+  balanced: [c => `${c} can beat you a lot of different ways`, c => `${c} is as balanced a team as there is`],
+};
+// a game-aware analyst observation for quiet moments
+function statColor() {
+  const o = [], top = topScorer();
+  if (top && top.stats.pts >= 8) o.push(`${top.last} leads all scorers with ${top.stats.pts}.`, `${top.last} has ${top.stats.pts} already. Hard to keep in front of.`);
+  const S = [teamStats(0), teamStats(1)];
+  for (const t of [0, 1]) {
+    const s = S[t], c = bCity(t);
+    if (s.fga >= 10) { const pct = Math.round(100 * s.fgm / s.fga); if (pct >= 55) o.push(`${c} is shooting ${pct} percent from the field. That's tough to beat.`); else if (pct <= 38) o.push(`${c} is just ${s.fgm} of ${s.fga} from the floor. Nothing is falling.`); }
+    if (s.tpm >= 4) o.push(`${c} has knocked down ${s.tpm} threes tonight.`);
+    if (s.tov >= 6) o.push(`${s.tov} turnovers for ${c}. You can't keep giving it away.`);
+    if (s.ast >= 8 && s.ast >= s.fgm * 0.6) o.push(`Look at the ball movement from ${c}. ${s.ast} assists on ${s.fgm} baskets.`);
+  }
+  if (Math.abs(S[0].reb - S[1].reb) >= 6) { const w = S[0].reb > S[1].reb ? 0 : 1; o.push(`${bCity(w)} is controlling the glass, ${Math.max(S[0].reb, S[1].reb)} rebounds to ${Math.min(S[0].reb, S[1].reb)}.`); }
+  o.push('Both teams are really getting after it on the defensive end.', 'You can feel the energy in this building.', 'Whoever wins the battle on the boards is going to win this one.',
+    'Big possession coming up here.', 'The spacing on the floor has been terrific.', 'Every possession matters at this point.');
+  return freshText(o);
+}
+
+// ---------- line pools (c: context object) ----------
+const LN = {
+  three: [c => `${c.n} for three... got it!`, c => `${c.n} lets it fly... good!`, c => `Splash. ${c.n} from deep.`, c => `${c.n}, from beyond the arc... yes!`, c => `${c.n} fires... count it!`, c => `Three-ball, ${c.n}... nothing but net!`],
+  threeDeep: [c => `${c.n} from way downtown... got it!`, c => `${c.n} pulls from deep, deep... and buries it!`, c => `Oh, from the parking lot! ${c.n}!`],
+  threeCorner: [c => `${c.n}, from the corner... good!`, c => `Corner three, ${c.n}... yes!`],
+  threeCS: [c => `${c.a} swings it to ${c.n}... for three... good!`, c => `${c.n}, catch and shoot... money!`, c => `Kick out to ${c.n}... drains it!`],
+  threeSB: [c => `${c.n}, the step-back three... got it!`, c => `Step back, ${c.n}... from deep... yes!`],
+  threeHand: [c => `${c.n} with a hand in the face... still buries it!`, c => `${c.n}, over the outstretched arm... good!`],
+  jumper: [c => `${c.n} pulls up... good.`, c => `${c.n} rises... and knocks it down.`, c => `Mid-range jumper, ${c.n}... money.`, c => `${c.n} from the elbow... good.`, c => `${c.n} with the jumper. Gets it to go.`],
+  jumperSB: [c => `Step-back jumper, ${c.n}... good!`, c => `${c.n} creates the space... and hits!`],
+  jumperFade: [c => `${c.n}, the fadeaway... got it!`, c => `Turnaround fade, ${c.n}... good!`],
+  jumperCS: [c => `${c.a} finds ${c.n}... knocks it down.`, c => `${c.n}, catch and shoot... good.`],
+  layup: [c => `${c.n} gets to the rim... and lays it in.`, c => `${c.n}, up and in.`, c => `Nice finish by ${c.n}.`, c => `${c.n} attacks the basket... good.`, c => `${c.n}, off the glass... counts.`, c => `${c.n} slices through the lane... scores.`],
+  layupEuro: [c => `${c.n}, the euro step... and the finish!`, c => `Euro step by ${c.n}... lays it in! Beautiful footwork!`, c => `${c.n} goes one way, then the other... and scores!`],
+  layupBreak: [c => `${c.n} on the break... lays it in.`, c => `${c.n} all alone... easy two.`, c => `Out in transition, ${c.n}... scores.`],
+  layupTough: [c => `${c.n} hangs in the air... and scoops it in! What a finish!`, c => `${c.n} through the traffic... and it goes!`],
+  dunk: [
+    [c => `${c.n} rises up... and hammers it home!`, c => `Two hands, all the way down! ${c.n}!`, c => `${c.n}... with authority!`],
+    [c => `${c.n} throws it down!`, c => `${c.n}, one hand... slam!`, c => `Big finish by ${c.n}!`, c => `${c.n} flushes it!`],
+    [c => `Tomahawk! ${c.n} cocks it back and throws it down!`, c => `${c.n}, with the tomahawk jam!`],
+    [c => `Oh, the windmill! ${c.n}!`, c => `${c.n} takes off... windmill! Are you serious?`],
+    [c => `${c.n} turns it around... reverse slam!`, c => `Back to the rim... and the reverse jam by ${c.n}!`],
+    [c => `Three-sixty! ${c.n} spins and slams it!`, c => `${c.n}, the full spin... oh my goodness!`],
+  ],
+  tip: [c => `Put back by ${c.n}!`, c => `${c.n} cleans it up.`, c => `${c.n}, on the second effort.`],
+  andOne: [c => `And one! ${c.n} scores through the contact!`, c => `${c.n}... and the foul! And one!`, c => `Bucket and the foul! ${c.n}!`],
+  buzzer: [c => `${c.n}... at the buzzer... it's good!`, c => `${c.n} lets it go... beat the clock! Yes!`, c => `Time running down... ${c.n}... got it!`],
+  miss3: [c => `${c.n} for three... no good.`, c => `${c.n} from deep... off the mark.`, c => `Three-point try, ${c.n}... rims out.`, c => `${c.n} launches... and it won't go.`],
+  missJ: [c => `${c.n} with the jumper... no good.`, c => `${c.n}, off the iron.`, c => `${c.n} can't get it to drop.`],
+  missL: [c => `${c.n} goes up... can't finish.`, c => `${c.n} at the rim... rolls off.`],
+  block: [c => `Rejected! ${c.n}!`, c => `Denied by ${c.n}!`, c => `${c.n} with the block!`, c => `Oh, get that out of here! ${c.n}!`, c => `${c.n} swats it away!`],
+  steal: [c => `Stolen by ${c.n}!`, c => `${c.n} picks the pocket!`, c => `${c.n} pokes it loose!`],
+  stealPass: [c => `Picked off! ${c.n} the other way!`, c => `${c.n} jumps the passing lane!`, c => `${c.n} reads it all the way... intercepted!`],
+  ankles: [c => `Oh! ${c.v} is down! ${c.n} broke the ankles!`, c => `${c.n} with the shake... and ${c.v} hits the floor!`, c => `Oh no! ${c.n} sends ${c.v} to the floor!`],
+  move: {
+    cross: [c => `${c.n}, crossover...`, c => `${c.n} crosses...`],
+    btl: [c => `${c.n}, between the legs...`, c => `${c.n} through the legs...`],
+    btb: [c => `${c.n}, behind the back...`, c => `Behind the back by ${c.n}...`],
+    spin: [c => `Spin move, ${c.n}...`, c => `${c.n} spins...`],
+    stepback: [c => `${c.n} steps back...`],
+  },
+  oreb: [c => `Offensive rebound, ${c.n}!`, c => `${c.n} crashes the glass!`, c => `Second chance for ${c.city}.`],
+  airball: [c => `Airball.`, c => `Oh... nothing but air.`],
+  // analyst
+  cDunk: ['Look at the lift on that.', 'Nobody in this building was stopping that.', "That's the kind of play that wakes up a whole bench.", "You can't teach that kind of explosion.", "That's going on the highlight reel.", 'The defense just conceded the lane there.'],
+  cDunkStyle: [null, null, ['The ball was cocked way behind the head. Pure power.'], ['A windmill, in a game. You just do not see that.', 'Full extension on the windmill. Ridiculous.'], ['Went under the rim and threw it back over the head. Great body control.'], ['A three-sixty in traffic. That is pure showmanship.']],
+  cEuro: ['Beautiful footwork. Sold one way, went the other.', 'That euro step froze the help defender completely.', "Long, long steps. The defender didn't know which way to go."],
+  cThree: ['Look at the balance on that release.', "When the feet are set like that, it's going in.", "You can't go under the screen against a shooter like that.", "That's what good spacing does for you.", 'Quick release. The defender never had a chance.'],
+  cStep: ['Created all that space with one dribble.', 'The step-back is so hard to guard when the footwork is that clean.'],
+  cTough: ['That is a really tough shot. Credit the shooter.', 'Great defense, better offense.'],
+  cAssist: [c => `Great find by ${c.a}.`, c => `${c.a} drew two defenders and made the right play.`, c => `Unselfish basketball. ${c.a} saw it before it opened up.`, c => `Nice extra pass from ${c.a}.`],
+  cBlock: ['Great timing. Waited for the ball to go up.', 'Stayed vertical and got all ball.', "That's rim protection right there.", 'Read the shot the whole way.'],
+  cSteal: ['Quick hands.', 'Lazy pass, and it got punished.', 'Great anticipation on that one.'],
+  cAnkles: ["That's just cruel. Sold the drive and came right back.", "You can't recover from that. The first step did all the work.", "Somebody help that defender find those ankles."],
+  cMiss: ['Good look, just did not fall.', 'Rushed that one a little.', 'Came up a touch short. The legs might be getting tired.'],
+  cCharge: ['Great position. Feet set, chest up. That is a winning play.', 'Took the hit for the team. Coaches love that.'],
+  cShotClock: [c => `Terrific defense from ${c.city}. Nothing easy on that possession.`, c => `${c.city} took away everything there.`],
+};
+
+// ---------- event commentary ----------
+function boothEvent(type, d) {
+  const L = BOOTH.last;
+  switch (type) {
+    case 'intro': {
+      BOOTH.mentions.clear(); BOOTH.last = {}; BOOTH.possT = -9; boothHush();
+      const [H, A] = GAME.teams, sd = (T, c) => pick(STYLE_DESC[T.style] || STYLE_DESC.balanced)(c);
+      const w = bSay('pbp', pick([`Good evening, everybody, and welcome to ${ARENA_NAMES[H.id]}.`, `Hello again, everyone, from ${ARENA_NAMES[H.id]}.`]), { prio: 3, ttl: 6, keep: true });
+      const m = bSay('pbp', `The ${A.city} ${A.name} are in town tonight to take on the ${H.city} ${H.name}.`, { after: w, delay: 0.1, ttl: 4, prio: 2, keep: true });
+      bSay('col', `${sd(H, H.city)}, and ${sd(A, A.city)}. ${pick(['Something has to give.', 'Should be a fun one.', 'Contrast in styles tonight.'])}`, { after: m, delay: 0.25, ttl: 5, keep: true });
+      break;
+    }
+    case 'tipwon': if (d.p) bSay('pbp', pick([`${bCity(d.p.team)} controls the tip, and we're underway.`, `And we're underway. ${bCity(d.p.team)} wins the tip.`]), { prio: 2, ttl: 3 }); break;
+    case 'slam':
+      L.slam = { p: d.p, style: d.style, t: GAME.t };
+      if (!d.make) { const c = { n: bN(d.p) }; const a = bSay('pbp', pick([`Oh! ${c.n} rattles it off the back iron!`, `${c.n} tries to throw it down... and can't!`]), { prio: 3, ex: 1, ttl: 2 }); if (chance(0.5)) bSay('col', pick(['Tried to put a little too much on that one.', 'Got a bit too ambitious there.']), { after: a, delay: 0.2, ttl: 3 }); }
+      break;
+    case 'eurostep': L.euro = { p: d.p, t: GAME.t }; break;
+    case 'dribblemove': {
+      L.move = { p: d.p, move: d.move, t: GAME.t };
+      const pool = LN.move[d.move]; if (pool && !BOOTH.cur && !BOOTH.q.length && chance(d.move === 'cross' ? 0.08 : 0.22)) bSay('pbp', fresh('mv' + d.move, pool)({ n: d.p.last }), { prio: 1, ttl: 0.8 });
+      break;
+    }
+    case 'ankles': {
+      const c = { n: bN(d.p), v: d.victim.last };
+      const a = bSay('pbp', fresh('ankles', LN.ankles)(c), { prio: 3, ex: 2, ttl: 2 });
+      if (chance(0.7)) bSay('col', fresh('cAnkles', LN.cAnkles), { after: a, delay: 0.3, ttl: 4 });
+      break;
+    }
+    case 'score': boothScore(d); break;
+    case 'miss': boothMiss(d.shot); break;
+    case 'airball': { const a = bSay('pbp', fresh('air', LN.airball)({}), { prio: 1, ttl: 1.5 }); if (chance(0.4)) bSay('col', pick(["The crowd won't let that one go.", 'Ooh. That one will be on the blooper reel.']), { after: a, delay: 0.3, ttl: 3 }); break; }
+    case 'block': {
+      const c = { n: bN(d.p) }, a = bSay('pbp', fresh('block', LN.block)(c), { prio: 2, ex: 1, ttl: 1.8 });
+      if (d.p.stats.blk >= 3 && chance(0.6)) bSay('col', `That's ${d.p.stats.blk} blocks for ${d.p.last} tonight.`, { after: a, delay: 0.25, ttl: 3.5 });
+      else if (chance(0.4)) bSay('col', fresh('cBlock', LN.cBlock), { after: a, delay: 0.25, ttl: 3.5 });
+      break;
+    }
+    case 'steal': {
+      L.steal = { team: d.p.team, t: GAME.t };
+      const c = { n: bN(d.p) }, a = bSay('pbp', fresh(d.pick ? 'stealP' : 'steal', d.pick ? LN.stealPass : LN.steal)(c), { prio: 2, ex: 1, ttl: 1.6 });
+      if (chance(0.3)) bSay('col', fresh('cSteal', LN.cSteal), { after: a, delay: 0.25, ttl: 3 });
+      break;
+    }
+    case 'rebound': if (d.off && chance(0.4)) bSay('pbp', fresh('oreb', LN.oreb)({ n: d.p.last, city: bCity(d.p.team) }), { prio: 1, ttl: 1.3 }); break;
+    case 'foul': {
+      const n = d.p.last;
+      if (d.type === 'charge') { const a = bSay('pbp', pick([`Charge! ${d.fouled.last} stands in there and takes it.`, `Offensive foul on ${n}. ${d.fouled.last} took the charge.`]), { prio: 2, ttl: 2 }); if (chance(0.6)) bSay('col', fresh('cCharge', LN.cCharge), { after: a, delay: 0.25, ttl: 3.5 }); }
+      else {
+        const a = bSay('pbp', d.type === 'shooting' ? pick([`Foul on the shot. ${n} with the contact.`, `Whistle... and that's a foul on ${n}.`]) : d.type === 'reach' ? pick([`Reaching foul on ${n}.`, `${n} gets caught reaching.`]) : pick([`Blocking foul on ${n}.`, `Foul, ${n}.`]), { prio: 1, ttl: 1.8 });
+        if (d.n >= 4) bSay('col', `That's foul number ${NUMW[d.n] || d.n} on ${n}. Has to be careful now.`, { after: a, delay: 0.25, ttl: 4 });
+        else if (d.n === 3 && GAME.quarter <= 2) bSay('col', `Three fouls on ${n} already, and we're still in the first half.`, { after: a, delay: 0.25, ttl: 4 });
+      }
+      break;
+    }
+    case 'turnover': if (d.p && d.reason === 'out of bounds') bSay('pbp', pick([`${d.p.last} steps out of bounds. Turnover.`, `Out of bounds on ${d.p.last}.`]), { prio: 1, ttl: 1.6 }); break;
+    case 'violation': if (d.type === 'shotclock') { const a = bSay('pbp', pick(['And that is a shot clock violation.', 'The shot clock expires!']), { prio: 2, ttl: 2 }); if (chance(0.5)) bSay('col', fresh('cSC', LN.cShotClock)({ city: bCity(opp(d.team)) }), { after: a, delay: 0.25, ttl: 3.5 }); } break;
+    case 'goaltend': bSay('pbp', pick(['Goaltending! The basket will count.', 'Oh, that was on the way down. Goaltending.']), { prio: 2, ttl: 2 }); break;
+    case 'ftsetup': {
+      const p = d.shooter, a = bSay('pbp', pick([`${p.last} to the line for ${NUMW[d.n]}.`, `${p.last} will shoot ${NUMW[d.n]}.`]), { prio: 1, ttl: 3.5, soft: true });
+      const r = p.r.ft, alt = r >= 86 ? pick([`${p.last} is about as automatic as it gets from the stripe.`, 'Pure stroke from the line.']) : r <= 62 ? pick([`Free throws are not ${p.last}'s strength.`, 'Big test at the line here.']) : null;
+      const line = chance(0.45) && alt ? alt : statColor();
+      if (line && chance(0.7)) bSay('col', line, { after: a, delay: 0.6, ttl: 5 });
+      break;
+    }
+    case 'hot': bSay('col', pick([`${d.p.last} has the hot hand right now.`, `Get ${d.p.last} the ball. Everything is falling.`, `${d.p.last} is in a rhythm. Three straight.`]), { prio: 1, delay: 0.3, ttl: 4 }); break;
+    case 'possession': {
+      // late in a close game, set the scene on every trip
+      const lead = GAME.score[d.team] - GAME.score[opp(d.team)];
+      if (GAME.quarter >= 4 && GAME.clock < 35 && GAME.clock > 2 && Math.abs(lead) <= 4 && GAME.t - BOOTH.possT > 6) {
+        BOOTH.possT = GAME.t; const s = Math.ceil(GAME.clock);
+        bSay('pbp', lead === 0 ? `${s} seconds left, all tied, and ${bCity(d.team)} has the ball.` : lead < 0 ? `${bCity(d.team)} down ${-lead}, with ${s} seconds to go.` : `${bCity(d.team)} ball, up ${lead}, ${s} seconds left.`, { prio: 2, ttl: 2.5 });
+      }
+      break;
+    }
+    case 'period': {
+      const q = d.q, hi = Math.max(...GAME.score), lo = Math.min(...GAME.score), lt = GAME.score[0] >= GAME.score[1] ? 0 : 1, tie = hi === lo;
+      if (d.final) {
+        const w = lt, top = topScorer(w), a = bSay('pbp', pick([`And that's the ball game! ${bCity(w)} wins it, ${hi} to ${lo}.`, `That'll do it! Final score, ${bCity(w)} ${hi}, ${bCity(opp(w))} ${lo}.`]), { prio: 3, ex: 1, ttl: 6, keep: true });
+        const m = hi - lo;
+        bSay('col', m <= 3 ? 'What a finish. That one went right down to the wire.' : m >= 18 ? `Total control from ${bCity(w)}, start to finish.` : top ? `${top.last} was the difference tonight, ${top.stats.pts} points.` : 'A complete team effort.', { after: a, delay: 0.3, ttl: 6, keep: true });
+      } else if (q >= 4) {
+        const a = bSay('pbp', `Tied at ${hi} at the end of regulation... we are going to overtime!`, { prio: 3, ex: 1, ttl: 5, keep: true });
+        bSay('col', pick(["You couldn't ask for anything more than this.", 'Five more minutes. Who wants it more?']), { after: a, delay: 0.3, ttl: 5, keep: true });
+      } else {
+        const where = q === 2 ? pick(["And that's halftime.", 'That will do it for the first half.']) : `That's the end of the ${ORDW[q - 1]} quarter.`;
+        const a = bSay('pbp', `${where} ${tie ? `We're all square at ${hi}.` : `${bCity(lt)} up ${hi - lo}, ${hi} to ${lo}.`}`, { prio: 3, ttl: 6, keep: true });
+        const top = topScorer(); const line = q === 2 && top && top.stats.pts >= 6 ? `${top.last} leads everyone with ${top.stats.pts} at the break.` : statColor();
+        if (line) bSay('col', line, { after: a, delay: 0.35, ttl: 6, keep: true });
+      }
+      break;
+    }
+    case 'replay': {
+      if (!d.on) break;
+      const s = L.slam && GAME.t - L.slam.t < 12 ? L.slam : null;
+      bSay('col', s ? pick(['Watch the takeoff on this one.', "Let's see that one again.", 'Here it is again. Look at the elevation.']) : pick(["Let's take another look.", 'Here it is again.']), { prio: 2, ttl: 3 });
+      break;
+    }
+  }
+}
+function boothScore(d) {
+  const p = d.shooter; if (!p) return;
+  const L = BOOTH.last, team = d.team, k = d.kind, shot = GAME.lastShot && GAME.lastShot.shooter === p ? GAME.lastShot : null;
+  const recent = (o, s) => o && o.p === p && GAME.t - o.t < s;
+  if (k === 'ft') {
+    const F = GAME.ftQueue; if (F && F.k >= F.n - 1 && F.made === F.n && F.n > 1 && chance(0.4)) bSay('pbp', pick([`${p.last} knocks down both.`, `Two for two from ${p.last}.`]), { prio: 1, ttl: 1.6 });
+    return;
+  }
+  const c = { n: bN(p), a: d.assist ? d.assist.last : '', city: bCity(team) };
+  const a0 = GAME.score[team], b0 = GAME.score[opp(team)], lead = a0 - b0, before = lead - d.pts, tough = shot && shot.chance < (k === 'three' ? 0.2 : 0.3);
+  const late = GAME.quarter >= 4 && GAME.clock < 40, secs = Math.ceil(GAME.clock);
+  const mv = recent(L.move, 2.2) ? L.move.move : null, fade = shot && shot.fade, cs = shot && p.catchT !== undefined && shot.t - p.catchT < 1.0;
+  const fastBreak = L.steal && L.steal.team === team && GAME.t - L.steal.t < 6;
+  let key, pool, prio = 2, ex = 1, color = null, cp = 0.4;
+  if (d.buzzer) { key = 'buzzer'; pool = LN.buzzer; prio = 3; ex = 2; cp = 0.7; color = pick(['Unbelievable! Ice water in the veins.', 'You cannot draw it up any better than that.']); }
+  else if (d.andOne) { key = 'andOne'; pool = LN.andOne; ex = 2; prio = 3; cp = 0.35; color = pick(['Strong, strong finish through the contact.', 'Took the bump and still finished.']); }
+  else if (k === 'dunk') {
+    const st = recent(L.slam, 3) ? L.slam.style : 1; key = 'dunk' + st; pool = LN.dunk[st] || LN.dunk[1]; prio = 3; ex = st >= 2 ? 2 : 1;
+    const sp = LN.cDunkStyle[st]; color = sp && chance(0.6) ? pick(sp) : fresh('cDunk', LN.cDunk); cp = st >= 2 ? 0.75 : 0.45;
+  } else if (k === 'three') {
+    const deep = d.dist > 8.4, corner = shot && Math.abs(shot.z) > COURT.HW - 1.3;
+    if (tough && chance(0.7)) { key = 'tH'; pool = LN.threeHand; ex = 2; color = fresh('cTough', LN.cTough); cp = 0.5; }
+    else if (mv === 'stepback') { key = 'tSB'; pool = LN.threeSB; ex = 2; color = fresh('cStep', LN.cStep); cp = 0.5; }
+    else if (deep) { key = 'tD'; pool = LN.threeDeep; ex = 2; }
+    else if (corner && chance(0.7)) { key = 'tC'; pool = LN.threeCorner; }
+    else if (cs && d.assist && chance(0.6)) { key = 'tCS'; pool = LN.threeCS; }
+    else { key = 'three'; pool = LN.three; }
+    if (!color) color = fresh('cThree', LN.cThree); cp = Math.max(cp, 0.3);
+  } else if (k === 'layup') {
+    if (recent(L.euro, 3)) { key = 'lE'; pool = LN.layupEuro; ex = 1; color = fresh('cEuro', LN.cEuro); cp = 0.6; }
+    else if (fastBreak) { key = 'lB'; pool = LN.layupBreak; prio = 2; }
+    else if (tough) { key = 'lT'; pool = LN.layupTough; ex = 1; color = fresh('cTough', LN.cTough); cp = 0.4; }
+    else { key = 'lay'; pool = LN.layup; prio = 1; ex = 0; cp = 0.25; }
+  } else if (k === 'jumper') {
+    if (mv === 'stepback') { key = 'jSB'; pool = LN.jumperSB; ex = 1; color = fresh('cStep', LN.cStep); cp = 0.4; }
+    else if (fade) { key = 'jF'; pool = LN.jumperFade; ex = 1; }
+    else if (cs && d.assist && chance(0.5)) { key = 'jCS'; pool = LN.jumperCS; prio = 1; ex = 0; }
+    else { key = 'jmp'; pool = LN.jumper; prio = 1; ex = 0; cp = 0.25; }
+  } else { key = 'tip'; pool = LN.tip; prio = 1; }
+  // not every routine bucket gets a call
+  if (prio === 1 && !late && chance(0.25)) return;
+  const call = bSay('pbp', fresh(key, pool)(c), { prio, ex, ttl: 2.2 });
+  if (!call) return;
+  // the play-by-play adds the situation when it matters
+  let tag = null;
+  if (late && before <= 0 && lead >= 0) tag = lead === 0 ? `And we're tied at ${a0}, with ${secs} seconds left!` : before < 0 ? `${c.city} takes the lead, with ${secs} seconds to go!` : `That breaks the tie! ${c.city} up ${lead}, ${secs} seconds left!`;
+  else if (before < 0 && lead > 0 && chance(0.65)) tag = pick([`That gives ${c.city} the lead.`, `And that puts ${c.city} in front, ${a0} to ${b0}.`]);
+  else if (before === 0 && lead > 0 && a0 + b0 > d.pts && chance(0.35)) tag = 'And that breaks the tie.';
+  else if (lead === 0 && chance(0.6)) tag = `All tied up at ${a0}.`;
+  else if (chance(0.12)) tag = bScoreLine(team);
+  const tagItem = tag ? bSay('pbp', tag, { after: call, delay: 0.05, ttl: 2, prio: 1 }) : null;
+  // analyst: runs and milestones first, then a read on the play itself
+  let run = d.pts; for (let i = GAME.runs.length - 1; i >= 0 && GAME.runs[i].team === team; i--) run += GAME.runs[i].pts;
+  const prevRun = run - d.pts, pts = p.stats.pts, prevPts = pts - d.pts;
+  let note = null;
+  if (run >= 8 && (prevRun < 8 || (prevRun < 12 && run >= 12))) note = `That's a ${run} to nothing run for ${c.city}. ${pick([`${bCity(opp(team))} needs a stop in the worst way.`, 'Somebody has to stop the bleeding.', team === 0 ? 'And this building is rocking.' : 'And the crowd has gone quiet.'])}`;
+  else if ([20, 30, 40].some(m => prevPts < m && pts >= m)) note = pick([`That's ${pts} for ${p.last} tonight.`, `${p.last} up to ${pts} now.`]);
+  else if (d.assist && chance(0.35)) note = fresh('cAssist', LN.cAssist)(c);
+  else if (color && chance(cp)) note = color;
+  if (note) bSay('col', note, { after: tagItem || call, delay: 0.25, ttl: 4 });
+}
+function boothMiss(s) {
+  if (!s || s.ft || !s.shooter || s.kind === 'dunk') return;
+  const p = s.shooter, c = { n: p.last };
+  let a = null;
+  if (s.pts === 3 && chance(0.4)) a = bSay('pbp', fresh('miss3', LN.miss3)(c), { prio: 1, ttl: 1.4 });
+  else if (s.kind === 'layup' && chance(0.3)) a = bSay('pbp', fresh('missL', LN.missL)(c), { prio: 1, ttl: 1.4 });
+  else if (s.kind === 'jumper' && chance(0.18)) a = bSay('pbp', fresh('missJ', LN.missJ)(c), { prio: 1, ttl: 1.4 });
+  if (a && chance(0.2)) bSay('col', fresh('cMiss', LN.cMiss), { after: a, delay: 0.25, ttl: 2.5 });
+}
+// fill silence with something worth saying
+function boothIdle() {
+  if (GAME.mode !== 'play') return;
+  const B = GAME.ball, h = B && B.holder;
+  if (GAME.phase === 'live' && h && GAME.sc > 14 && chance(0.55)) {
+    const q = GAME.quarter, cl = Math.ceil(GAME.clock), mm = Math.floor(cl / 60), ss = cl % 60;
+    const when = q <= 4 ? `${mm ? `${mm} ${ss < 10 ? 'oh ' : ''}${ss}` : `${ss} seconds`} to go in the ${ORDW[q - 1]}` : `${mm ? `${mm} ${ss < 10 ? 'oh ' : ''}${ss}` : `${ss} seconds`} left in overtime`;
+    bSay('pbp', pick([`${h.last} brings it up for ${bCity(h.team)}.`, `${bCity(h.team)} with the ball, ${when}.`, `${h.last} with it. ${bScoreLine(h.team)}`]), { prio: 0.5, ttl: 2 });
+  } else { const s = statColor(); if (s) bSay('col', s, { prio: 0.5, ttl: 3 }); }
+}
 // ===== 14_ui.js =====
 // ---------------------------------------------------------------------------
 // UI: menus, matchup, settings, pause, box score, HUD & broadcast graphics
@@ -3897,7 +5460,7 @@ const OPTS = {
   camera: { label: 'Camera', vals: ['broadcast', 'courtside', 'skybox'], fmt: v => CAM.names[Math.max(0, CAM.modes.indexOf(v))], apply: v => { CAM.mode = Math.max(0, CAM.modes.indexOf(v)); } },
   quality: { label: 'Graphics', vals: ['low', 'medium', 'high'], fmt: v => v[0].toUpperCase() + v.slice(1), apply: () => { resizeRenderer(); if (GAME.teams.length) buildArena(GAME.teams[0], GAME.teams[1]); } },
   shotMeter: { label: 'Shot Meter', vals: [true, false], fmt: v => v ? 'On' : 'Off' },
-  announcer: { label: 'PA Announcer', vals: [true, false], fmt: v => v ? 'On' : 'Off' },
+  announcer: { label: 'Commentary', vals: [true, false], fmt: v => v ? 'On' : 'Off' },
   master: { label: 'Master Volume', vals: VOLS, fmt: v => Math.round(v * 100) + '%', apply: applyVolumes, lim: true },
   music: { label: 'Music', vals: VOLS, fmt: v => Math.round(v * 100) + '%', apply: applyVolumes, lim: true },
   crowd: { label: 'Crowd', vals: VOLS, fmt: v => Math.round(v * 100) + '%', apply: applyVolumes, lim: true },
@@ -4340,6 +5903,8 @@ async function boot() {
     try { await Promise.race([Promise.all(['italic 900 64px "Barlow Condensed"', 'italic 800 32px "Barlow Condensed"', '800 32px "Barlow Condensed"', '600 20px "Barlow"'].map(f => document.fonts.load(f))), new Promise(r => setTimeout(r, 2500))]); } catch (e) { }
     uiLoading(0.3, 'Building arena'); await frameYield();
     resizeRenderer();
+    uiLoading(0.34, 'Sculpting players');
+    await avPreload(f => uiLoading(0.34 + 0.38 * f, 'Sculpting players'));
     startAttract(UI.sel.home, UI.sel.away);
     uiLoading(0.75, 'Warming up'); await frameYield();
     idlePose(STEP); updateCamera(STEP); drawScene(STEP); renderFrame();
